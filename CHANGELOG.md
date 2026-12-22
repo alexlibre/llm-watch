@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.0a3
+- CUDA OOM is named in the log, Launch status, and session bar. Crash lines
+  are compacted to short `OOM:` text and wrap to the pane width.
+- Launch VRAM check uses usable GPU memory: total minus other GPU apps, plus
+  a 256 MiB margin. Overflow is marked in red against that budget.
+- Defunct `llama-server` processes are ignored and reaped so a load crash
+  does not look like a live pid.
+
 ## v0.1.0a2
 - Header shows a detailed bottleneck (`idle`, `PCIe-upload`, `CPU-experts`,
   `GPU-bound`, `mixed`) with the deciding GPU, CPU, and PCIe numbers, shortened

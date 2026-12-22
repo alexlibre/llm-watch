@@ -4,7 +4,7 @@
 
 ![llm-watch launch](docs/screenshot2.png)
 
-Status: **alpha** (v0.1.0a2) — API, keys, and layout may change.
+Status: **alpha** (v0.1.0a3) — API, keys, and layout may change.
 
 htop-like terminal monitor and launch control for a `llama.cpp` server,
 tuned for MoE-offload setups (limited VRAM, experts on CPU, dynamic MoE
@@ -21,9 +21,10 @@ Full reference: **[docs/manual.md](docs/manual.md)**.
   available, IO PSI); detailed bottleneck that still fits the header.
 - **Launch:** editable server parameters (ngl, GPU expert layers, `-cmoe`
   and MoE cache, KV type, ubatch, threads, sampling); command preview;
-  live VRAM/RAM estimate from the current fields, with overflow in red;
-  model picker dialog; presets; export `.sh`; start, stop, and restart
-  `llama-server`.
+  live VRAM/RAM estimate from the current fields, compared with usable GPU
+  memory after other apps, with overflow in red; crash logs wrap and call
+  out CUDA OOM; model picker dialog; presets; export `.sh`; start, stop,
+  and restart `llama-server`.
 - **Daemon:** 1 s sample loop (poll on the second, TUI redraw +0.5 s);
   telemetry from the server log, `nvidia-smi`, `/proc`, `/slots`, and
   `/metrics`; padded redraw.

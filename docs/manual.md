@@ -1,6 +1,6 @@
 # llm-watch manual
 
-Version **0.1.0a2** (alpha). Layout, keys, and flags may change.
+Version **0.1.0a3** (alpha). Layout, keys, and flags may change.
 
 llm-watch is a terminal monitor and launch controller for a `llama.cpp`
 `llama-server` process. It is built for MoE offload on machines with limited
@@ -149,7 +149,7 @@ llm-watch [--version] [--poll SECONDS] {daemon,tui,report}
 | `llm-watch` or `llm-watch tui` | Curses interface. |
 | `llm-watch daemon` | Telemetry loop. `--poll` sets the sample interval in seconds (default `1.0`). |
 | `llm-watch report` | Print a profile table from `events.jsonl`. |
-| `llm-watch --version` | Print `llm-watch 0.1.0a2`. |
+| `llm-watch --version` | Print `llm-watch 0.1.0a3`. |
 
 The TUI needs a running daemon (or a fresh `state.json`) for charts, GPU
 numbers, and the session bar. The log pane reads `logs/` directly.
@@ -236,10 +236,13 @@ Totals show **IN** and **OUT** token counts. The factoid grid is two columns:
 | `PSI io` | IO pressure `some avg10` |
 
 Right pane: compacted live log. Title shows file name, visible line count,
-and mode `FOLLOW`, `PAUSED`, or `SCROLL`.
+and mode `FOLLOW`, `PAUSED`, or `SCROLL`. Long lines wrap to the pane
+width. CUDA `out of memory` lines become short `OOM:` text. After a load
+crash the log title, Launch status, and session bar name the OOM.
 
 Session bar: TUI uptime, session IN/OUT from the daemon stats, cold/warm
-counts, decode `n` / mean / min / max, and the alert list.
+counts, decode `n` / mean / min / max, and the alert list. An OOM crash
+is shown at the start of the bar in red.
 
 Charts keep up to 240 samples. Bars are one column wide with a one-column
 gap. The vertical scale is the min and max of the visible series. Empty
@@ -341,11 +344,13 @@ context size, `parallel`, KV type, and the number of layers that store K/V.
 Indexer and SSM state, MoE cache MiB, and a compute/CUDA allowance are
 added separately.
 
-The summary shows estimated VRAM, GPU capacity, current GPU use, and
-headroom. If the estimate exceeds GPU capacity, those rows and a
-`VRAM OVERFLOW` line are drawn in red. RAM rows show mapped or resident
-weights versus `MemAvailable`. The numbers are a planning estimate, not a
-substitute for a real load.
+The summary shows estimated VRAM, other GPU apps, usable GPU memory
+(capacity minus those apps), current GPU use, and headroom. Overflow is
+true when the estimate plus a 256 MiB margin exceeds usable GPU memory.
+Those rows and a `VRAM OVERFLOW` line are drawn in red. RAM rows show
+mapped or resident weights versus `MemAvailable`. The numbers are a
+planning estimate, not a substitute for a real load. After a load crash
+the status line reports `OOM:` and the CUDA allocation that failed.
 
 ### Generated command
 
@@ -482,6 +487,7 @@ Alerts written into `state.json`:
 | `gpu_hot` | GPU temperature `>= 80` °C |
 | `throttle:<reasons>` | `clocks_event_reasons.active` is outside `{0x0, 0x0000000000000000, 0x400, 0x0000000000000400}` |
 | `cache_reuse_disabled` | The log contained `cache_reuse is not supported` |
+| `cuda_oom` | The log reported CUDA out of memory and `llama-server` is not running |
 
 The session bar uses a red foreground when any alert other than
 `cache_reuse_disabled` is present.
@@ -491,8 +497,9 @@ A log line `graph reallocs = A / B` with `B > 0` is stored as event
 
 ## Log view
 
-The TUI log reader tails the newest `*.log`, keeps 4000 compacted lines, and
-starts from the last 200 KB when it opens a file.
+The TUI log reader tails the newest `*.log`, keeps 4000 compacted lines,
+wraps each line to the pane width, and starts from the last 200 KB when it
+opens a file.
 
 Compaction:
 
@@ -504,6 +511,8 @@ Compaction:
 - decode eval → `DEC <tok>tok <s>s <tps>t/s`
 - total time → `total <s>s <tok>tok`
 - graphs / reallocs / LCP / LRU / stop / task start shortened similarly.
+- CUDA malloc / buffer alloc / KV cache failures → `E OOM: …`
+- `failed to fit params to free device memory` → `W OOM: params do not fit free device memory`
 
 Lines `model has unused tensor … -- ignoring` collapse into
 `... N unused tensors ignored`.

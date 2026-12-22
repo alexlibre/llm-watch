@@ -4,13 +4,14 @@ import os, sys, json, time, re, shlex, signal, subprocess, statistics, argparse,
 from pathlib import Path
 from collections import deque
 
-__version__ = "0.1.0a2"
+__version__ = "0.1.0a3"
 
 LLAMA = Path(os.environ.get("LLAMA_DIR", Path.home() / "llama.cpp"))
 LOG_DIR = LLAMA / "logs"; OUT = LLAMA / "watch"; OUT.mkdir(exist_ok=True)
 MODELS_DIR = LLAMA / "models"; SERVER_BIN = LLAMA / "build/bin/llama-server"
 EVENTS = OUT / "events.jsonl"; STATE = OUT / "state.json"; PRESETS = OUT / "presets.json"
-MAXH = 240; LOGW = 60; PARAMW = 64; TICK = 1.0; POLL = 1.0; RENDER_OFFSET = 0.5
+MAXH = 240; LOGW = 64; PARAMW = 64; TICK = 1.0; POLL = 1.0; RENDER_OFFSET = 0.5
+VRAM_MARGIN_MIB = 256
 KV_BPE = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
 _GGUF_CACHE = {}
 RAMP8 = "▁▂▃▄▅▆▇█"; CLK = os.sysconf("SC_CLK_TCK")
@@ -50,13 +51,77 @@ def compact(raw):
     s = re.sub(r"selected slot by LRU, n_tokens = (\d+), t_last = \d+", r"LRU n=\1", s)
     s = re.sub(r"stop processing: n_tokens = (\d+), truncated = (\d+)", r"stop n=\1 trunc=\2", s)
     s = re.sub(r"processing task, is_child = \d+", "task start", s)
+    s = re.sub(r"allocating ([\d.]+) MiB on device \d+: cudaMalloc failed: out of memory",
+               r"OOM: CUDA malloc failed, tried \1 MiB", s)
+    s = re.sub(r"failed to allocate CUDA0 buffer of size (\d+)",
+               lambda m: f"OOM: CUDA0 buffer alloc failed ({int(m.group(1)) // 1024 // 1024} MiB)", s)
+    s = re.sub(r"failed to initialize the context: failed to allocate buffer for kv cache",
+               "OOM: KV cache did not fit in VRAM", s)
+    s = re.sub(r"failed to create context with model '([^']+)'",
+               lambda m: f"context failed for {Path(m.group(1)).name}", s)
+    s = re.sub(r"failed to create_context with model '([^']+)'",
+               lambda m: f"load failed for {Path(m.group(1)).name}", s)
+    s = re.sub(r"exiting due to model loading error", "EXIT: model loading error", s)
+    s = re.sub(r"failed to fit params to free device memory:.*",
+               "OOM: params do not fit free device memory", s)
+    if "OOM:" in s:
+        parts = s.split()
+        lv = parts[0] if parts and parts[0] in ("I", "W", "E", "D") else ""
+        s = f"{lv} {s[s.find('OOM:'):]}".strip()
     return s.strip()
+
+OOM_RE = re.compile(r"out of memory|cudaMalloc failed|failed to allocate CUDA|KV cache did not fit|params do not fit free device memory|OOM:", re.I)
+OK_RE = re.compile(r"model loaded|server is listening|llama server listening|starting the main loop", re.I)
+
+def oom_text(oom):
+    s = re.sub(r"^[IWED]\s+", "", str(oom or "").strip())
+    s = re.sub(r"^OOM:\s*", "", s, flags=re.I)
+    return f"OOM: {s}" if s else "OOM: CUDA out of memory"
+
+def proc_state(pid):
+    try: return Path(f"/proc/{pid}/stat").read_text().split()[2]
+    except Exception: return None
 
 def server_pid():
     try:
         out = subprocess.run(["pgrep", "-x", "llama-server"], capture_output=True, text=True).stdout.split()
-        return int(out[0]) if out else None
+        for tok in out:
+            pid = int(tok)
+            if proc_state(pid) not in (None, "Z"): return pid
+        return None
     except Exception: return None
+
+def reap_children():
+    try:
+        while True:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid <= 0: break
+    except ChildProcessError:
+        pass
+    except Exception:
+        pass
+
+def log_oom(path=None, nbytes=12000):
+    p = Path(path) if path else newest_log()
+    if not p or not p.exists(): return None
+    try:
+        data = p.read_bytes()[-nbytes:].decode("utf-8", "replace")
+    except Exception:
+        return None
+    last_ok = -1; hits = []
+    for i, line in enumerate(data.splitlines()):
+        raw = strip(line)
+        s = compact(raw)
+        if OK_RE.search(raw) or OK_RE.search(s):
+            last_ok = i
+        if OOM_RE.search(s) or OOM_RE.search(raw):
+            hits.append((i, s or raw))
+    hits = [(i, s) for i, s in hits if i > last_ok]
+    if not hits: return None
+    for _, s in hits:
+        if "cudaMalloc" in s or "tried " in s or "KV cache" in s:
+            return s
+    return hits[0][1]
 
 def fingerprint(pid):
     if not pid: return {}
@@ -80,8 +145,26 @@ def gpu():
         t, c, p, u, mu, mt, reasons, ps, gen, wid = [x.strip() for x in r]
         return {"temp": float(t), "mhz": int(c), "watt": float(p), "util": int(u),
                 "vram_used": int(mu), "vram_total": int(mt), "reasons": reasons,
-                "pstate": ps, "pcie_gen": gen, "pcie_width": wid}
+                "pstate": ps, "pcie_gen": gen, "pcie_width": wid,
+                "llama_mib": 0, "other_mib": int(mu)}
     except Exception: return {}
+
+def gpu_procs():
+    llama = other = 0
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
+        live = server_pid()
+        for line in out.splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) < 3: continue
+            try: pid, mem = int(parts[0]), int(float(parts[2]))
+            except Exception: continue
+            if live and pid == live: llama += mem
+            else: other += mem
+    except Exception:
+        pass
+    return llama, other
 
 def pcie_bus():
     try:
@@ -167,10 +250,15 @@ def parse(line, cur, pending):
     if RE["lru"].search(line): pending["sim"] = 0.0; return None
     if "launch_slot_" in line: cur["phase"] = "prefill"; return None
     m = RE["load"].search(line)
-    if m: return {"type": "load", "model": m.group(1)}
+    if m:
+        cur.pop("oom", None)
+        return {"type": "load", "model": m.group(1)}
     m = RE["ctx"].search(line)
     if m: cur["ctx"] = int(m.group(1)); return None
     if RE["reuse_dis"].search(line): cur["reuse_disabled"] = True; return {"type": "alert", "kind": "cache_reuse_disabled"}
+    if OOM_RE.search(line):
+        cur["oom"] = compact(line) or line.strip()
+        return {"type": "alert", "kind": "cuda_oom", "detail": cur["oom"]}
     m = RE["proc"].search(line)
     if m: cur["prefill_live"] = float(m.group(5)); cur["progress"] = float(m.group(3)); cur["ctx_used"] = int(m.group(2)); cur["ctx_base"] = int(m.group(2)); cur["phase"] = "prefill"; return None
     m = RE["gen"].search(line)
@@ -247,6 +335,12 @@ def daemon(poll=POLL):
                 if changed and key != run_key: stats = new_stats(); rings = {k: [] for k in rings}; sims = []
                 run_key = key
             g = gpu(); live = cur.get("live", {})
+            llama_mib, other_mib = gpu_procs()
+            if g:
+                g["llama_mib"] = llama_mib
+                # graphics apps are in memory.used but not always in compute-apps
+                used = g.get("vram_used") or 0
+                g["other_mib"] = max(other_mib, max(0, used - llama_mib))
             pr = proc_stats(pid, prev, dt) if pid else {}; prev.update({k: pr[k] for k in ("ticks", "rb", "wb") if k in pr})
             sy = sys_stats(); bus = pcie_bus()
             phase = cur.get("phase")
@@ -260,6 +354,8 @@ def daemon(poll=POLL):
             if g.get("temp", 0) >= 80: alerts.append("gpu_hot")
             if g.get("reasons", "0x0") not in ("0x0", "0x0000000000000000", "0x400", "0x0000000000000400"): alerts.append("throttle:" + g["reasons"])
             if cur.get("reuse_disabled"): alerts.append("cache_reuse_disabled")
+            oom = cur.get("oom") or log_oom(p)
+            if oom and not pid: alerts.append("cuda_oom")
             hit = sum(1 for s in sims if s >= 0.9) / len(sims) if sims else None
             srv = {}
             slots = http_json(port, "/slots")
@@ -293,7 +389,8 @@ def daemon(poll=POLL):
             state = {"ts": now, "run": cur.get("run", {}), "gpu": g,
                      "live": {"task": live.get("task"), "tg": tg_v, "tg_3s": live.get("tg_3s") if phase == "decode" else 0},
                      "hist": rings, "stats": stats, "cache_hit_rate": hit, "progress": cur.get("progress"),
-                     "alerts": alerts, "log": str(p) if p else None, "server_pid": pid,
+                     "alerts": alerts, "oom": oom if (oom and not pid) else None,
+                     "log": str(p) if p else None, "server_pid": pid,
                      "proc": pr, "sys": sy, "bus": bus, "srv": srv, "llm": llm}
             tmp = STATE.with_suffix(".tmp"); tmp.write_text(json.dumps(state)); tmp.replace(STATE)
         time.sleep(0.05)
@@ -568,6 +665,13 @@ def estimate_launch(p, gpu=None, sysinfo=None):
     ram = weights_cpu + (0 if p.get("load_mode") == "mmap" else weights_cpu)
     def mib(b): return int(round(b / 1024 / 1024))
     total = gpu.get("vram_total"); used = gpu.get("vram_used")
+    llama_mib = gpu.get("llama_mib")
+    other = gpu.get("other_mib")
+    if other is None and isinstance(used, (int, float)):
+        other = max(0, int(used) - int(llama_mib or 0))
+    usable = None
+    if isinstance(total, (int, float)):
+        usable = int(total) - int(other or 0)
     rows = [
         ("GPU weights", mib(weights_gpu), False),
         ("GPU experts", mib(expert_gpu), False),
@@ -577,14 +681,18 @@ def estimate_launch(p, gpu=None, sysinfo=None):
         ("compute+CUDA", mib(compute + overhead), False),
         ("VRAM estimate", mib(vram), False),
         ("GPU capacity", total if total is not None else "-", False),
+        ("other GPU apps", other if other is not None else "-", False),
+        ("GPU usable", usable if usable is not None else "-", False),
         ("GPU used now", used if used is not None else "-", False),
     ]
     over = False
-    if isinstance(total, (int, float)):
-        head = int(total) - mib(vram)
-        over = head < 0
+    if usable is not None:
+        need = mib(vram) + VRAM_MARGIN_MIB
+        head = usable - mib(vram)
+        over = need > usable
         rows.append(("VRAM headroom", head, over))
         rows[6] = ("VRAM estimate", mib(vram), over)
+        rows[9] = ("GPU usable", usable, over)
     ram_mib = mib(weights_cpu)
     avail = sysinfo.get("avail")
     mmap = p.get("load_mode") == "mmap"
@@ -597,9 +705,9 @@ def estimate_launch(p, gpu=None, sysinfo=None):
         else:
             rows.append(("RAM headroom", int(avail) - ram_mib, ram_over))
     note = (f"ctx {ctx} x parallel {parallel} x {p.get('kv_k')}/{p.get('kv_v')} x {n_kv_layers} KV layers"
-            f" | ngl {ngl} gpuExp {gpu_exp} cmoe {cmoe}")
+            f" | ngl {ngl} gpuExp {gpu_exp} cmoe {cmoe} | margin {VRAM_MARGIN_MIB} MiB")
     return {"rows": rows, "over": over, "note": note, "parsed": bool(info),
-            "vram_mib": mib(vram), "arch": (info or {}).get("arch") or "?"}
+            "vram_mib": mib(vram), "usable": usable, "arch": (info or {}).get("arch") or "?"}
 
 FIELDS = [
  ("model", "model", "model"), ("alias", "alias", "str"),
@@ -662,15 +770,18 @@ def build_argv(p):
 
 def stop_server():
     pid = server_pid()
-    if not pid: return None
+    if not pid:
+        reap_children(); return None
     try: os.kill(pid, signal.SIGTERM)
     except Exception: pass
     for _ in range(30):
-        if not Path(f"/proc/{pid}").exists(): break
+        if proc_state(pid) in (None, "Z"): break
         time.sleep(0.2)
-    if Path(f"/proc/{pid}").exists():
+    if proc_state(pid) not in (None, "Z"):
         try: os.kill(pid, signal.SIGKILL)
         except Exception: pass
+        time.sleep(0.2)
+    reap_children()
     return pid
 
 def launch_server(p):
@@ -811,6 +922,19 @@ def legend_for(view):
         return " Tab/2 Launch  ? help  q quit | a follow  p pause  j/k scroll  g/G  f/F filter "
     return " Tab/1 Monitor  ? help  q quit | j/k move  -/+ edit  Enter  L/S/R  E export  W/O preset "
 
+def wrap_log(line, width):
+    width = max(8, width)
+    if len(line) <= width: return [line]
+    out = []; s = line
+    while s:
+        if len(s) <= width:
+            out.append(s); break
+        cut = s.rfind(" ", 0, width + 1)
+        if cut < width // 3: cut = width
+        out.append(s[:cut].rstrip())
+        s = s[cut:].lstrip()
+    return out or [""]
+
 def level_color(line):
     parts = line.split()
     lv = parts[0] if parts and parts[0] in ("W", "I", "E", "D") else ""
@@ -899,6 +1023,7 @@ def tui(stdscr):
     paused = False; follow = True; snapshot = []; scroll = 0; filt = ""
     params = default_params(fingerprint(server_pid()))
     sel = 0; lscroll = 0; status = "ready"; presets_i = -1; help_on = False
+    launch_watch = None; gpu_extra = {}
     wins = {}; last_size = None; dirty_log = True; dirty_launch = True; last_view = None
     next_render = float(int(time.time()) + 1) + RENDER_OFFSET; last_sess = ""; overlay_dirty = False
     def invalidate():
@@ -913,9 +1038,30 @@ def tui(stdscr):
                 "foot": curses.newwin(1, w, h - 1, 0)}
     while True:
         h, w = stdscr.getmaxyx()
+        reap_children()
         lines.extend(reader.poll())
         st = json.loads(STATE.read_text()) if STATE.exists() else {}
-        run = st.get("run", {}); pid = st.get("server_pid"); g = st.get("gpu", {})
+        run = st.get("run", {}); g = dict(st.get("gpu", {}))
+        pid = st.get("server_pid")
+        if pid and proc_state(int(pid)) in (None, "Z"): pid = None
+        pid = pid or server_pid()
+        now = time.time(); tick_soon = now >= next_render
+        if tick_soon or not gpu_extra:
+            llama_mib, other_apps = gpu_procs()
+            gpu_extra = {"llama_mib": llama_mib, "other_apps": other_apps}
+        if g.get("vram_used") is not None:
+            llama_mib = int(g.get("llama_mib") or gpu_extra.get("llama_mib") or 0)
+            other_apps = int(gpu_extra.get("other_apps") or 0)
+            g["llama_mib"] = llama_mib
+            g["other_mib"] = max(int(g.get("other_mib") or 0), other_apps,
+                                 max(0, int(g.get("vram_used") or 0) - llama_mib))
+        oom = st.get("oom") or ((log_oom(st.get("log")) if not pid else None))
+        oom_msg = oom_text(oom) if oom and not pid else None
+        if launch_watch and not pid:
+            status = oom_msg or "server exited during load"
+            launch_watch = None; dirty_launch = True
+        elif oom_msg and not status.startswith("OOM"):
+            status = oom_msg; dirty_launch = True
         live = st.get("live", {}); hist = st.get("hist", {}); stats = st.get("stats", {})
         hr = st.get("cache_hit_rate"); pr = st.get("proc", {}); sy = st.get("sys", {})
         bus = st.get("bus", {}); srv = st.get("srv", {}); llm = dict(st.get("llm", {}))
@@ -990,18 +1136,25 @@ def tui(stdscr):
                 Hr, Wr = wr.getmaxyx()
                 src = snapshot if (paused or not follow) else list(lines)
                 shown = [l for l in src if (not filt or filt in l)]
+                visw = max(8, Wr - 2)
+                visual = [(chunk, level_color(l)) for l in shown for chunk in wrap_log(l, visw)]
                 inner = Hr - 2
-                maxscroll = max(0, len(shown) - inner)
+                maxscroll = max(0, len(visual) - inner)
                 scroll = min(scroll, maxscroll)
                 if follow and not paused: scroll = 0
                 mode = "PAUSED" if paused else ("FOLLOW" if follow else "SCROLL")
-                wbox(wr, 0, 0, Hr, Wr, f"log {Path(st.get('log') or '?').name} n={len(shown)} {mode}", 4,
+                title = f"log {Path(st.get('log') or '?').name} n={len(shown)} {mode}"
+                if oom_msg: title += " OOM"
+                wbox(wr, 0, 0, Hr, Wr, title, 3 if oom_msg else 4,
                      bottom="a follow  p pause  j/k scroll  g/G  f/F")
-                end = len(shown) - scroll; start = max(0, end - inner)
+                end = len(visual) - scroll; start = max(0, end - inner)
                 for i in range(inner):
                     li = start + i
-                    l = shown[li] if li < end else ""
-                    wput(wr, 1 + i, 1, (l[:Wr - 2]).ljust(Wr - 2), level_color(l) if l else curses.A_NORMAL)
+                    if li < end:
+                        l, attr = visual[li]
+                    else:
+                        l, attr = "", curses.A_NORMAL
+                    wput(wr, 1 + i, 1, (l[:visw]).ljust(visw), attr)
                 wr.refresh()
         else:
             if tick or dirty_launch:
@@ -1025,11 +1178,21 @@ def tui(stdscr):
                         wput(wl, 1 + i, 1, " " * (Wl - 2))
                 wbox(wr, 0, 0, Hr, Wr, "COMMAND / STATUS / LIVE / MEMORY", 5)
                 cmd = shlex.join(build_argv(params)); yy = 1
-                cmd_n = 3 if Hr < 30 else 5
+                cmd_n = 2 if Hr < 30 else 5
                 chunks = [cmd[i:i + Wr - 3] for i in range(0, len(cmd), max(1, Wr - 3))][:cmd_n]
                 for ci in range(cmd_n):
                     wput(wr, yy, 1, (chunks[ci] if ci < len(chunks) else "").ljust(Wr - 3), curses.color_pair(6)); yy += 1
-                wput(wr, yy, 1, f"status: {status}   running pid: {pid or '-'}".ljust(Wr - 3), curses.color_pair(1)); yy += 1
+                st_attr = curses.color_pair(3) | curses.A_BOLD if oom_msg or str(status).startswith("OOM") else curses.color_pair(1)
+                status_line = f"status: {status}   running pid: {pid or '-'}"
+                status_chunks = wrap_log(status_line, max(8, Wr - 3))
+                if Hr < 30: status_chunks = status_chunks[:2]
+                for chunk in status_chunks:
+                    if yy >= Hr - 1: break
+                    wput(wr, yy, 1, chunk.ljust(Wr - 3), st_attr); yy += 1
+                if oom_msg and oom_msg not in status_line and yy < Hr - 1:
+                    for chunk in wrap_log(oom_msg, max(8, Wr - 3)):
+                        if yy >= Hr - 1: break
+                        wput(wr, yy, 1, chunk.ljust(Wr - 3), curses.A_BOLD | curses.color_pair(3)); yy += 1
                 bn = llm.get("bottleneck_detail") or llm.get("bottleneck", "-")
                 wput(wr, yy, 1, f"decode tg {live.get('tg','-')} t/s   {bn}".ljust(Wr - 3), curses.A_BOLD | curses.color_pair(1)); yy += 1
                 chart_h = 5 if Hr < 30 else 7
@@ -1041,20 +1204,37 @@ def tui(stdscr):
                 est = estimate_launch(params, g, sy)
                 title = "MEMORY ESTIMATE" + ("" if est["parsed"] else " (approx)")
                 wput(wr, yy, 1, title.ljust(Wr - 3), curses.A_BOLD | curses.color_pair(5)); yy += 1
-                if yy < Hr - 1:
+                if yy < Hr - 1 and Hr >= 28:
                     wput(wr, yy, 1, est["note"][:Wr - 3].ljust(Wr - 3), curses.A_DIM); yy += 1
-                summary = [r for r in est["rows"] if r[0] in ("VRAM estimate", "GPU capacity", "GPU used now", "VRAM headroom", "RAM mapped", "RAM weights", "RAM available", "RAM headroom", "RAM note")]
-                detail = [r for r in est["rows"] if r not in summary]
+                by_name = {r[0]: r for r in est["rows"]}
+                summary_names = ["VRAM estimate", "other GPU apps", "GPU usable", "VRAM headroom",
+                                 "GPU capacity", "GPU used now", "RAM mapped", "RAM weights",
+                                 "RAM available", "RAM headroom", "RAM note"]
+                if Hr < 30:
+                    summary_names = ["VRAM estimate", "other GPU apps", "GPU usable", "VRAM headroom"]
+                    if not est["over"]:
+                        summary_names += ["RAM mapped", "RAM weights", "RAM available", "RAM headroom"]
+                summary = [by_name[n] for n in summary_names if n in by_name]
+                detail = [r for r in est["rows"] if r[0] not in summary_names and r[0] not in ("GPU capacity", "GPU used now")]
                 def put_row(name, val, bad):
                     nonlocal yy
                     if yy >= Hr - 1: return
                     attr = curses.color_pair(3) | curses.A_BOLD if bad else curses.A_NORMAL
                     num = f"{val:>8}"
                     wput(wr, yy, 1, f"{name:<16}{num}".ljust(Wr - 3), attr); yy += 1
+                overflow_drawn = False
+                overflow_msg = "VRAM OVERFLOW: estimate exceeds usable GPU memory" if Wr >= 56 else "VRAM OVERFLOW: usable GPU"
                 for name, val, bad in summary:
                     put_row(name, val, bad)
-                if est["over"] and yy < Hr - 1:
-                    wput(wr, yy, 1, "VRAM OVERFLOW: estimate exceeds GPU capacity".ljust(Wr - 3), curses.A_BOLD | curses.color_pair(3)); yy += 1
+                    if name == "VRAM headroom" and est["over"]:
+                        for chunk in wrap_log(overflow_msg, max(8, Wr - 3)):
+                            if yy >= Hr - 1: break
+                            wput(wr, yy, 1, chunk.ljust(Wr - 3), curses.A_BOLD | curses.color_pair(3)); yy += 1
+                        overflow_drawn = True
+                if est["over"] and not overflow_drawn:
+                    for chunk in wrap_log(overflow_msg, max(8, Wr - 3)):
+                        if yy >= Hr - 1: break
+                        wput(wr, yy, 1, chunk.ljust(Wr - 3), curses.A_BOLD | curses.color_pair(3)); yy += 1
                 if yy < Hr - 2:
                     wput(wr, yy, 1, f"{'item':<16}{'MiB':>8}".ljust(Wr - 3), curses.A_DIM); yy += 1
                     for name, val, bad in detail:
@@ -1068,10 +1248,14 @@ def tui(stdscr):
                 wl.refresh(); wr.refresh()
         if tick or overlay_dirty:
             dur = time.time() - t0
-            sess = f"Session {int(dur//60)}:{int(dur%60):02d}   IN {fmt(stats.get('in_tokens',0))}  OUT {fmt(stats.get('gen_tokens',0))}   cold={stats.get('cold_n',0)} warm={stats.get('warm_n',0)}   decode {fstats(stats.get('decode',{}))}   alerts: {', '.join(st.get('alerts',[])) or 'none'}"
+            alert_txt = ', '.join(st.get('alerts', [])) or 'none'
+            sess = f"Session {int(dur//60)}:{int(dur%60):02d}   IN {fmt(stats.get('in_tokens',0))}  OUT {fmt(stats.get('gen_tokens',0))}   cold={stats.get('cold_n',0)} warm={stats.get('warm_n',0)}   decode {fstats(stats.get('decode',{}))}   alerts: {alert_txt}"
+            if oom_msg:
+                sess = f"{oom_msg}   {sess}"
+                alert_txt = oom_msg
             wbox(ws, 0, 0, 3, w, "session", 6)
             wput(ws, 1, 2, sess.ljust(max(0, w - 4)),
-                 curses.color_pair(3) if [a for a in st.get("alerts", []) if a != "cache_reuse_disabled"] else curses.A_DIM)
+                 curses.color_pair(3) if oom_msg or [a for a in st.get("alerts", []) if a != "cache_reuse_disabled"] else curses.A_DIM)
             ws.refresh()
             wput(wf, 0, 0, legend_for(view)[:w - 1].ljust(w - 1), curses.A_DIM); wf.refresh()
             last_sess = sess; overlay_dirty = False
@@ -1095,7 +1279,9 @@ def tui(stdscr):
                     follow = False; snapshot = list(lines)
                 src = snapshot if (paused or not follow) else list(lines)
                 shown = [l for l in src if (not filt or filt in l)]
-                maxscroll = max(0, len(shown) - inner)
+                visw = max(8, wins["right"].getmaxyx()[1] - 2)
+                visual = [w for l in shown for w in wrap_log(l, visw)]
+                maxscroll = max(0, len(visual) - inner)
                 scroll = max(0, min(maxscroll, scroll + delta)); dirty_log = True
                 if scroll == 0 and not paused:
                     follow = True; snapshot = []
@@ -1175,7 +1361,8 @@ def tui(stdscr):
                     o = FIELDS[sel][3]; params[key] = o[(o.index(params[key]) + 1) % len(o)]
             elif ch == ord("L"):
                 try:
-                    newpid, argv = launch_server(params); status = f"launched pid={newpid}"
+                    newpid, argv = launch_server(params); launch_watch = newpid
+                    status = f"launched pid={newpid}"
                 except Exception as e: status = f"launch failed: {e}"
             elif ch == ord("S"): stop_server(); status = "stopped"
             elif ch == ord("R"): params = default_params(fingerprint(server_pid())); status = "reset to defaults"
