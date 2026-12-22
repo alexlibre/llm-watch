@@ -2,6 +2,8 @@
 
 ![llm-watch monitor](docs/screenshot.png)
 
+![llm-watch launch](docs/screenshot2.png)
+
 Status: **alpha** (v0.1.0a1) — API, keys, and layout may change.
 
 htop-like terminal monitor and launch control for a `llama.cpp` server,

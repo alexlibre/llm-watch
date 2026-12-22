@@ -248,6 +248,8 @@ not show through.
 
 ## Launch tab
 
+![Launch tab](screenshot2.png)
+
 Left pane **PARAMS**: one field per row. The model row shows the file name.
 Right pane **COMMAND / STATUS / LIVE**: the full `llama-server` argv (up to
 six wrapped lines), status text, running pid, live decode tg, bottleneck, a
