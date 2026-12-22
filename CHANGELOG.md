@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.1.0b1 (first beta)
+- Install and the wrapper restart the daemon when the module version changes.
+  The daemon writes `version` into `state.json`; the TUI marks a mismatch.
+- The run fingerprint stays filled while `llama-server` is alive, including
+  after the daemon switches log files. The header shows model, ctx, and
+  llama/other VRAM.
+- Launch and stop ask for confirmation. Esc leaves the current server alone.
+- Stdlib tests cover OOM compact, fit warnings, estimate overflow/tight, and
+  log OOM after a successful load.
+- Launch compares fields with the running cmdline (`C` pulls it) and shows
+  `est vs live`. After a stable load the daemon writes a per-profile VRAM
+  calibration.
+- Session bar shows `llama-server` uptime. Current request task/phase/tg
+  are separate factoids from run averages.
+- Launch `F` proposes a lighter VRAM set. `A` applies the last successful
+  profile. Each `L` is recorded in `watch/launches.jsonl` and listed by
+  `report`.
+- Log loads are split with `--- load <file> ---`. Launch shows a short
+  command, VRAM fields above sampling, and memory above the live chart.
+  `cache_reuse_disabled` is yellow. Prefill keeps the last live rate.
+  Bottleneck advice is on Launch (`B`).
+- The CLI stays `llm_watch.py`; parse, estimate, daemon, and the TUI live
+  in `llm_watchlib`. `install.sh` copies the package next to the entry
+  file. Prefill last is taken from the prompt-eval line when the server
+  does not print live progress.
+
 ## v0.1.0a4
 - Launch marks VRAM overflow only when the estimate exceeds usable GPU
   memory. A remaining headroom below 256 MiB is shown as a yellow tight fit.

@@ -2,9 +2,29 @@
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 PY="${LLM_WATCH_PY:-$HOME/.local/lib/llm-watch/llm_watch.py}"
 [ -f "$PY" ] || PY="$LLAMA_DIR/tools/llm_watch.py"
+STATE="$LLAMA_DIR/watch/state.json"
+need_restart=0
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user is-active --quiet llm-watch.service 2>/dev/null || \
-    systemctl --user start llm-watch.service 2>/dev/null || true
+  if ! systemctl --user is-active --quiet llm-watch.service 2>/dev/null; then
+    need_restart=1
+  elif [ -f "$STATE" ]; then
+    state_ver=$(python3 -c 'import json,sys
+try:
+    print(json.load(open(sys.argv[1])).get("version") or "")
+except Exception:
+    print("")
+' "$STATE" 2>/dev/null || true)
+    tui_ver=$(python3 "$PY" --version 2>/dev/null | awk '{print $2}')
+    if [ -n "$tui_ver" ] && [ "$state_ver" != "$tui_ver" ]; then
+      need_restart=1
+    fi
+  else
+    need_restart=1
+  fi
+  if [ "$need_restart" = 1 ]; then
+    systemctl --user restart llm-watch.service 2>/dev/null || \
+      systemctl --user start llm-watch.service 2>/dev/null || true
+  fi
 fi
-for _ in 1 2 3 4 5 6; do [ -f "$LLAMA_DIR/watch/state.json" ] && break; sleep 0.5; done
+for _ in 1 2 3 4 5 6; do [ -f "$STATE" ] && break; sleep 0.5; done
 exec python3 "$PY" "${@:-tui}"

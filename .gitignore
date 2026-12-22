@@ -6,3 +6,4 @@ logs/
 state.json
 events.jsonl
 presets.json
+/docs/backlog/

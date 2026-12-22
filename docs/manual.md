@@ -1,16 +1,16 @@
 # llm-watch manual
 
-Version **0.1.0a4** (alpha). Layout, keys, and flags may change.
+Version **0.1.0b1** (beta). Layout, keys, and flags may still change.
 
 llm-watch is a terminal monitor and launch controller for a `llama.cpp`
 `llama-server` process. It is built for MoE offload on machines with limited
 VRAM: some expert layers stay on the GPU, the rest run on the CPU, and an
 optional dynamic MoE cache keeps hot experts in VRAM.
 
-The program is a single Python module that uses only the standard library
-(`curses`, `urllib`, `json`, `subprocess`). A background daemon collects
-telemetry once per second. The TUI reads that snapshot and draws Monitor and
-Launch. A separate `report` command summarises completed tasks.
+The program is a CLI entry `llm_watch.py` plus the stdlib package
+`llm_watchlib` (`curses`, `urllib`, `json`, `subprocess`). A background daemon
+collects telemetry once per second. The TUI reads that snapshot and draws
+Monitor and Launch. A separate `report` command summarises completed tasks.
 
 ![Monitor tab](screenshot.png)
 
@@ -68,13 +68,14 @@ llm-watch
 `install.sh` does the following:
 
 1. Checks that `python3` and `curses` are available.
-2. Copies `llm_watch.py` to `$PREFIX/lib/llm-watch/llm_watch.py`.
+2. Copies `llm_watch.py` and `llm_watchlib/` to `$PREFIX/lib/llm-watch/`.
 3. Copies the wrapper to `$PREFIX/bin/llm-watch`.
 4. Writes `~/.config/systemd/user/llm-watch.service` from
    `systemd/llm-watch.service.in`, substituting the installed Python path and
    `LLAMA_DIR`.
-5. Runs `systemctl --user daemon-reload` and
-   `systemctl --user enable --now llm-watch.service`.
+5. Runs `systemctl --user daemon-reload`,
+   `systemctl --user enable llm-watch.service`, and
+   `systemctl --user restart llm-watch.service`.
 6. Appends `$PREFIX/bin` to `PATH` in `~/.bashrc` when that directory is not
    already on `PATH`.
 
@@ -90,15 +91,25 @@ The wrapper `llm-watch`:
    `$HOME/.local/lib/llm-watch/llm_watch.py`, then
    `$LLAMA_DIR/tools/llm_watch.py`.
 2. Starts `llm-watch.service` when systemd is present and the unit is idle.
+   Restarts the unit when `state.json` is missing or its `version` differs
+   from the TUI module.
 3. Waits up to three seconds for `$LLAMA_DIR/watch/state.json`.
 4. Runs `python3` with `tui` when no command is given, otherwise forwards the
    arguments.
 
 ### Quick start
 
-Place a GGUF under `$LLAMA_DIR/models/<name>/` (or
-`$LLAMA_DIR/models/<group>/<name>/`). Start a server on port 8080 with
-`--slots` and `--metrics`, or use the Launch tab. Then:
+1. `./install.sh` and `source ~/.bashrc` if `PATH` was updated.
+2. Place a GGUF under `$LLAMA_DIR/models/<name>/` (or
+   `$LLAMA_DIR/models/<group>/<name>/`). `$LLAMA_DIR/logs` and
+   `build/bin/llama-server` are required for Launch.
+3. Run `llm-watch`. Press `2` for Launch, check estimate against usable
+   VRAM, press `L`, and confirm.
+4. Press `1` for Monitor: server uptime, live llama VRAM, and the log.
+   After a request the prefill chart title keeps `prefill last`.
+
+A server started outside Launch should listen on port 8080 with `--slots`
+and `--metrics`. Then:
 
 ```bash
 llm-watch
@@ -121,6 +132,9 @@ Paths are relative to `LLAMA_DIR` (default `~/llama.cpp`).
 | `watch/state.json` | Latest telemetry snapshot for the TUI. Written atomically via `state.tmp`. |
 | `watch/events.jsonl` | Task, load, and alert events. Input for `report`. |
 | `watch/presets.json` | Named Launch presets. |
+| `watch/calib.json` | Per-profile VRAM estimate correction. |
+| `watch/launches.jsonl` | Planned, successful, and OOM Launch records. |
+| `watch/last_good.json` | Last profile that stayed loaded long enough to calibrate. |
 | `watch/launch-command.sh` | Command exported with `E` on the Launch tab. |
 | `models/*/*.gguf` and `models/*/*/*.gguf` | Models offered on the Launch tab. Split files other than `00001-of-00002.gguf` are skipped. |
 | `build/bin/llama-server` | Binary used by Launch. |
@@ -149,7 +163,7 @@ llm-watch [--version] [--poll SECONDS] {daemon,tui,report}
 | `llm-watch` or `llm-watch tui` | Curses interface. |
 | `llm-watch daemon` | Telemetry loop. `--poll` sets the sample interval in seconds (default `1.0`). |
 | `llm-watch report` | Print a profile table from `events.jsonl`. |
-| `llm-watch --version` | Print `llm-watch 0.1.0a4`. |
+| `llm-watch --version` | Print `llm-watch 0.1.0b1`. |
 
 The TUI needs a running daemon (or a fresh `state.json`) for charts, GPU
 numbers, and the session bar. The log pane reads `logs/` directly.
@@ -161,12 +175,19 @@ the end. On first pass it rebuilds in-memory stats from that tail and does
 not append those events to `events.jsonl`. Later lines that parse as events
 are appended.
 
+Source lives in `llm_watch.py` (CLI) and `llm_watchlib/` (paths, log parse,
+telemetry, GGUF, estimate, launch, daemon, report, TUI). Install copies both.
+
 Every `--poll` seconds the daemon:
 
-1. Finds `llama-server` with `pgrep -x llama-server` and reads the first PID.
-2. Fingerprints `/proc/<pid>/cmdline`: alias, model file name, `-cmoe`,
-   `--moe-cache-mib`, GPU expert layer count from the `-ot` block pattern,
-   `exps=CPU`, `--ubatch-size`, `--ctx-size`, `--cache-type-k`.
+1. Finds a live `llama-server` with `pgrep -x llama-server`, skipping
+   defunct PIDs.
+2. Fingerprints `/proc/<pid>/cmdline` on every poll: alias, model path,
+   `-cmoe`, `--moe-cache-mib`, GPU expert layers, `exps=CPU`, ngl, ctx,
+   ubatch, batch, parallel, KV types, flash-attn, load/lazy, cache-reuse,
+   and port. Switching the followed log file keeps the current fingerprint.
+   After a stable load the daemon writes `watch/calib.json` for that
+   profile.
 3. Samples `nvidia-smi` for temperature, SM clock, power, utilisation, VRAM,
    throttle reasons, pstate, and PCIe link. Samples `nvidia-smi dmon -s t`
    for PCIe RX/TX.
@@ -177,11 +198,10 @@ Every `--poll` seconds the daemon:
 6. Updates ring buffers of length 240 for decode tg, prefill, watts, GPU
    util, temperature, VRAM, CPU, SSD read, and PCIe TX. A missing sample is
    stored as `0`, so every series advances on each poll.
-7. Writes `state.json`.
+7. Writes `state.json`, including the daemon `version`.
 
-When the server PID changes, the run fingerprint is refreshed. If the
-fingerprint JSON changes, decode/prefill stats, rings, and the similarity
-window are reset.
+When the server PID changes, decode/prefill stats, rings, and the
+similarity window are reset.
 
 Log parsing recognises prompt progress, prompt eval, decode eval, live
 `n_gen` / `tg`, LCP slot similarity, LRU slot selection, graphs reused,
@@ -202,25 +222,35 @@ another port; Monitor HTTP fields then stay empty until a server listens on
 Header:
 
 - Clock, version, tab hints, tick and render offset.
-- Run line: alias, pid, `cmoe`, cache MiB, GPU expert layers, KV type,
-  ubatch.
-- Live line: VRAM used/total, decode `tg` and 3-second `tg`, power,
-  temperature, GPU util, cache hit percent, and a detailed bottleneck
+- Version line: TUI version. If the daemon `version` differs, the line
+  adds `daemon vX mismatch`.
+- Run line: alias, model file, pid, `cmoe`, cache MiB, GPU expert layers,
+  context, KV type, ubatch. A live pid with an empty fingerprint shows
+  `run: unknown`.
+- Live line: VRAM used/total, llama and other GPU MiB, decode `tg` and
+  3-second `tg`, power, temperature, GPU util, cache hit percent, and a
+  detailed bottleneck
   (`idle`, `PCIe-upload`, `CPU-experts`, `GPU-bound`, or `mixed`) with the
   GPU, CPU, and PCIe numbers that selected it. The line is shortened when
   the terminal is narrow so the bottleneck still fits.
 
 Left pane, top row: bar charts for GPU util, decode tg, and live prefill
-tok/s.
+tok/s. After prefill ends, the chart title keeps `prefill last N t/s`.
 
 Left pane, bottom row: Power (green-to-red ramp on 256-colour terminals),
 SSD read MB/s, and **TOTALS / FACTOIDS**.
 
-Totals show **IN** and **OUT** token counts. The factoid grid is two columns:
+Totals show **IN** and **OUT** token counts. The factoid grid is two columns
+when the pane is wide enough, otherwise one column. Labels keep a gap so
+they do not run together. On a short terminal each factoid is one line.
 
 | Label | Source |
 | --- | --- |
-| `dec t/s` | Mean decode tok/s over completed tasks in this run |
+| `req task` | Current request task id |
+| `req phase` | `prefill`, `decode`, or `idle` |
+| `req tg t/s` | Live decode tok/s of the current request |
+| `req in/out` | Prompt and generated tokens of the current request |
+| `dec t/s mean` | Mean decode tok/s over completed tasks in this run |
 | `pre cold t/s` | Mean prefill tok/s for cold tasks |
 | `pre warm t/s` | Mean prefill tok/s for warm tasks |
 | `cache hit` | Share of the last 50 tasks with `f_sim >= 0.9` |
@@ -240,9 +270,9 @@ and mode `FOLLOW`, `PAUSED`, or `SCROLL`. Long lines wrap to the pane
 width. CUDA `out of memory` lines become short `OOM:` text. After a load
 crash the log title, Launch status, and session bar name the OOM.
 
-Session bar: TUI uptime, session IN/OUT from the daemon stats, cold/warm
-counts, decode `n` / mean / min / max, and the alert list. An OOM crash
-is shown at the start of the bar in red.
+Session bar: `llama-server` uptime, TUI uptime, session IN/OUT from the
+daemon stats, cold/warm counts, decode `n` / mean / min / max, and the
+alert list. An OOM crash is shown at the start of the bar in red.
 
 Charts keep up to 240 samples. Bars are one column wide with a one-column
 gap. The vertical scale is the min and max of the visible series. Empty
@@ -258,11 +288,14 @@ the hotkeys for the current tab.
 
 ![Launch tab](screenshot2.png)
 
-Left pane **PARAMS**: one field per row. The model row shows the file name.
-Right pane **COMMAND / STATUS / LIVE / MEMORY**: the `llama-server` argv,
-status text, running pid, live decode tg, detailed bottleneck, a decode
-chart, IN/OUT, context fill, SSD read, PCIe TX, CPU, RAM available, IO PSI,
-and a memory estimate for the current parameters.
+Left pane **PARAMS**: VRAM/RAM fields first, then a `SAMPLING` header.
+The model row shows the file name. On a tall terminal a short VRAM legend
+sits under the fields.
+
+Right pane **COMMAND / STATUS / LIVE / MEMORY**: a short command line
+(model, gpuExp, ctx, ubatch, kv, ngl), status, pid, the memory estimate,
+other GPU processes, live decode tg, bottleneck advice, a short decode
+chart, and IN/OUT. `V` expands the full argv.
 
 Defaults (before a running server fingerprint is applied):
 
@@ -295,7 +328,8 @@ Defaults (before a running server fingerprint is applied):
 | port | 8080 |
 | host | `127.0.0.1` |
 
-When a `llama-server` is already running, reset (`R`) copies ctx, ubatch,
+When a `llama-server` is already running, the form starts from that
+cmdline. `C` pulls the running cmdline again. Reset (`R`) copies ctx, ubatch,
 cache MiB, KV type, GPU expert layers, `-cmoe`, `exps=CPU`, and alias from
 that process.
 
@@ -344,9 +378,13 @@ context size, `parallel`, KV type, and the number of layers that store K/V.
 Indexer and SSM state, MoE cache MiB, and a compute/CUDA allowance are
 added separately.
 
-The summary shows estimated VRAM, other GPU apps, usable GPU memory
-(capacity minus those apps), current GPU use, live llama VRAM, and
-headroom. Overflow is true when the estimate exceeds usable GPU memory.
+The summary shows estimated VRAM, estimate versus live llama VRAM, the
+calibration delta, other GPU apps, usable GPU memory (capacity minus those
+apps), current GPU use, live llama VRAM, and headroom. After a stable load
+the daemon stores `live - raw estimate` in `watch/calib.json` for that
+profile and later estimates apply the delta. Overflow is true when the
+estimate exceeds usable GPU memory. Launch status shows `params match` or
+`params differ` against the running cmdline.
 Those rows and a `VRAM OVERFLOW` line are drawn in red. If the estimate
 still fits but headroom is below 256 MiB, the headroom row and a
 `VRAM TIGHT` line are drawn in yellow. RAM rows show mapped or resident
@@ -418,9 +456,14 @@ The log pane footer repeats `a follow  p pause  j/k scroll  g/G  f/F`.
 | Left / `-` | Decrease a number, previous select option, previous model |
 | Right / `+` / Space | Increase a number, next select option, next model, toggle a bool |
 | Enter | Open the model picker or a value dialog; toggle a bool; cycle a select |
-| `L` | Launch or restart |
-| `S` | Stop |
+| `L` | Launch or restart after confirm when a pid is live or VRAM overflow is marked |
+| `S` | Stop after confirm |
 | `R` | Reset to defaults, overlaying the running server fingerprint |
+| `C` | Pull the running server cmdline into the Launch fields |
+| `F` | Propose a lighter VRAM set. Enter applies, Esc cancels. Does not start the server |
+| `A` | Apply the last good profile, or fit if none is stored. Does not start the server |
+| `B` | Apply the bottleneck advice when it changes parameters. Does not start the server |
+| `V` | Expand or collapse the full `llama-server` argv |
 | `E` | Export `launch-command.sh` |
 | `W` | Save preset |
 | `O` | Load next preset |
@@ -440,17 +483,23 @@ profile  cmoe  cacheMiB  gpuExp  ub  kv  n  coldTPS  warmTPS  decTPS  hit%
 `coldTPS`, `warmTPS`, and `decTPS` are medians. `hit%` is the share of tasks
 in the group with `f_sim >= 0.9`. Missing medians print as `-`.
 
+If `watch/launches.jsonl` has records, `report` then prints a launch table:
+model, gpuExp, ctx, ubatch, estimate, live MiB, and outcome `planned` /
+`ok` / `oom`.
+
 ## Metrics
 
 | Name | Meaning |
 | --- | --- |
-| `tg` | Instant decode tokens per second from the live `n_gen` log line |
+| `tg` | Instant decode tokens per second from the live `n_gen` log line, or from `/metrics` predicted tokens while a slot is decoding |
 | `tg_3s` | Three-second decode rate from the same line |
-| prefill live | Tokens per second from the latest prompt-progress line |
+| prefill live | Tokens per second from slot prompt progress, `/metrics`, or the latest prompt-progress line |
+| prefill last | Last completed or live prefill rate; the chart title keeps this after the request |
 | cache hit | Last 50 completed tasks, fraction with LCP `f_sim >= 0.9` |
 | ctx fill | `ctx_used / ctx`. `ctx` comes from `n_ctx_slot` or `--ctx-size` |
 | IN | `llamacpp:prompt_tokens_total` when `/metrics` is available, otherwise the sum of prefill tokens from completed tasks |
-| OUT | `llamacpp:predicted_tokens_total` when `/metrics` is available, otherwise the sum of decode tokens |
+| OUT | `llamacpp:predicted_tokens_total` or `llamacpp:tokens_predicted_total` when `/metrics` is available, otherwise the sum of decode tokens |
+| live prefill rate | Slot `n_prompt_tokens_processed` delta, then `/metrics` prompt tokens, then a prompt-progress log line |
 | cold / warm | Cold: LCP similarity below 0.5. Warm: every other completed task, including LRU selections (`f_sim = 0`) |
 | GPU util, power, temp, VRAM | First GPU reported by `nvidia-smi` |
 | PCIe tx | Last numeric fields of `nvidia-smi dmon -s t` |
@@ -491,8 +540,8 @@ Alerts written into `state.json`:
 | `cache_reuse_disabled` | The log contained `cache_reuse is not supported` |
 | `cuda_oom` | The log reported CUDA out of memory and `llama-server` is not running |
 
-The session bar uses a red foreground when any alert other than
-`cache_reuse_disabled` is present.
+The session bar uses a red foreground for OOM, `gpu_hot`, and throttle.
+`cache_reuse_disabled` alone paints the bar yellow.
 
 A log line `graph reallocs = A / B` with `B > 0` is stored as event
 `vram_realloc_changed`.
@@ -501,7 +550,8 @@ A log line `graph reallocs = A / B` with `B > 0` is stored as event
 
 The TUI log reader tails the newest `*.log`, keeps 4000 compacted lines,
 wraps each line to the pane width, and starts from the last 200 KB when it
-opens a file.
+opens a file. A `loading model` line inserts `--- load <basename> ---`
+above the compacted load text.
 
 Compaction:
 
