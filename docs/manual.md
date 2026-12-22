@@ -1,6 +1,6 @@
 # llm-watch manual
 
-Version **0.1.0b2** (beta). Layout, keys, and flags may still change.
+Version **0.1.0b3** (beta). Layout, keys, and flags may still change.
 
 llm-watch is a terminal monitor and launch controller for a `llama.cpp`
 `llama-server` process. It is built for MoE offload on machines with limited
@@ -48,7 +48,9 @@ Monitor and Launch. A separate `report` command summarises completed tasks.
 - `$LLAMA_DIR/build/bin/llama-server` for the Launch tab. Monitor attaches to
   any `llama-server` that is already running.
 - A recent `llama.cpp` build that understands `--lazy-mode`, `--load-mode`,
-  `--slots`, and `--metrics`. Launch always passes those flags.
+  `--slots`, `--metrics`, and `--spec-type draft-dflash2`. Launch always
+  passes the first four. DFlash2 flags are added when `speculative` is
+  `dflash2`.
 
 `$LLAMA_DIR` must exist before the first run. On import the module creates
 `$LLAMA_DIR/watch`.
@@ -136,7 +138,8 @@ Paths are relative to `LLAMA_DIR` (default `~/llama.cpp`).
 | `watch/launches.jsonl` | Planned, successful, and OOM Launch records. |
 | `watch/last_good.json` | Last profile that stayed loaded long enough to calibrate. |
 | `watch/launch-command.sh` | Command exported with `E` on the Launch tab. |
-| `models/*/*.gguf` and `models/*/*/*.gguf` | Models offered on the Launch tab. Split files other than `00001-of-00002.gguf` are skipped. |
+| `models/*/*.gguf` and `models/*/*/*.gguf` | Models offered on the Launch tab. Split files other than `00001-of-00002.gguf` are skipped. Names containing `dflash` are skipped. |
+| `drafts/*.gguf` | DFlash2 draft GGUFs. Default file: `drafts/dflash2-Qwen4-35B-A3B-Q8_0.gguf`. |
 | `build/bin/llama-server` | Binary used by Launch. |
 
 Launch writes `--log-file` to `logs/<alias>.log`. The `logs` directory must
@@ -163,7 +166,7 @@ llm-watch [--version] [--poll SECONDS] {daemon,tui,report}
 | `llm-watch` or `llm-watch tui` | Curses interface. |
 | `llm-watch daemon` | Telemetry loop. `--poll` sets the sample interval in seconds (default `1.0`). |
 | `llm-watch report` | Print a profile table from `events.jsonl`. |
-| `llm-watch --version` | Print `llm-watch 0.1.0b2`. |
+| `llm-watch --version` | Print `llm-watch 0.1.0b3`. |
 
 The TUI needs a running daemon (or a fresh `state.json`) for charts, GPU
 numbers, and the session bar. The log pane reads `logs/` directly.
@@ -293,7 +296,7 @@ The model row shows the file name. On a tall terminal a short VRAM legend
 sits under the fields.
 
 Right pane **COMMAND / STATUS / LIVE / MEMORY**: a short command line
-(model, gpuExp, ctx, ubatch, kv, ngl), status, pid, the memory estimate,
+(model, gpuExp, ctx, ubatch, kv, ngl, spec), status, pid, the memory estimate,
 other GPU processes, live decode tg, bottleneck advice, a short decode
 chart, and IN/OUT. `V` expands the full argv.
 
@@ -320,6 +323,10 @@ Defaults (before a running server fingerprint is applied):
 | load-mode | mmap |
 | lazy-mode | on |
 | cache-reuse | 256 |
+| speculative | `dflash2` when the default draft file exists, else `off` |
+| draft model | `$LLAMA_DIR/drafts/dflash2-Qwen4-35B-A3B-Q8_0.gguf` |
+| spec-draft-n-max | 4 |
+| spec-draft-p-min | 0.0 |
 | n predict | 16384 |
 | temp | 0.7 |
 | top-p | 0.95 |
@@ -330,8 +337,13 @@ Defaults (before a running server fingerprint is applied):
 
 When a `llama-server` is already running, the form starts from that
 cmdline. `C` pulls the running cmdline again. Reset (`R`) copies ctx, ubatch,
-cache MiB, KV type, GPU expert layers, `-cmoe`, `exps=CPU`, and alias from
-that process.
+cache MiB, KV type, GPU expert layers, `-cmoe`, `exps=CPU`, alias, and
+DFlash2 fields from that process.
+
+When `speculative` is `dflash2`, Launch adds `-md`, `--spec-type draft-dflash2`,
+`--spec-draft-n-max`, `--spec-draft-p-min`, and `--spec-draft-ngl 99`. A missing
+draft file stops the launch. The VRAM table adds a `draft` row for the file
+plus 128 MiB of buffers. Names with `dflash` are left out of the model picker.
 
 ### Field ranges
 
@@ -350,6 +362,10 @@ that process.
 | flash-attn | select | | `on`, `off`, `auto` | |
 | load-mode | select | | `mmap`, `none` | |
 | cache-reuse | int | 64 | 0 | 4096 |
+| speculative | select | | `off`, `dflash2` | |
+| draft model | str | | path to a DFlash2 GGUF | |
+| spec-draft-n-max | int | 1 | 1 | 16 |
+| spec-draft-p-min | float | 0.05 | 0.0 | 1.0 |
 | n predict | int | 1024 | 256 | 65536 |
 | temp | float | 0.05 | 0.0 | 2.0 |
 | top-p | float | 0.05 | 0.0 | 1.0 |

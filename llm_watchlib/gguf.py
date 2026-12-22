@@ -9,6 +9,7 @@ def discover_models():
     ms = sorted(MODELS_DIR.glob("*/*/*.gguf")) + sorted(MODELS_DIR.glob("*/*.gguf"))
     seen = []
     for m in ms:
+        if "dflash" in m.name.lower(): continue
         if m.name.endswith("00001-of-00002.gguf") or "-of-" not in m.name:
             if m not in seen: seen.append(m)
     return seen or [Path("/nonexistent.gguf")]

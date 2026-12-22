@@ -43,6 +43,19 @@ def fingerprint(pid):
     kvv = re.findall(r"--cache-type-v (\w+)", a)
     model_path = g(r"--model (\S+)") or "?"
     lazy = g(r"--lazy-mode (\w+)")
+    def arg_after(*flags):
+        for i, tok in enumerate(args[:-1]):
+            if tok in flags: return args[i + 1]
+        return None
+    spec_type = arg_after("--spec-type") or "none"
+    spec = "dflash2" if "draft-dflash2" in str(spec_type).split(",") else "off"
+    draft = arg_after("-md", "--spec-draft-model", "--model-draft") or ""
+    nmax = arg_after("--spec-draft-n-max")
+    pmin = arg_after("--spec-draft-p-min", "--draft-p-min")
+    try: spec_n = int(nmax) if nmax is not None else 4
+    except Exception: spec_n = 4
+    try: spec_pmin = float(pmin) if pmin is not None else 0.0
+    except Exception: spec_pmin = 0.0
     return {"alias": g(r"--alias (\S+)") or "?", "model": model_path.split("/")[-1],
             "model_path": model_path, "cmoe": "-cmoe" in args,
             "cache_mib": int(g(r"--moe-cache-mib (\d+)") or 0),
@@ -57,7 +70,8 @@ def fingerprint(pid):
             "load_mode": g(r"--load-mode (\w+)") or "?",
             "lazy": lazy != "off" if lazy else True,
             "cache_reuse": int(g(r"--cache-reuse (\d+)") or 0),
-            "port": int(g(r"--port (\d+)") or 0)}
+            "port": int(g(r"--port (\d+)") or 0),
+            "spec": spec, "draft": draft, "spec_n": spec_n, "spec_pmin": spec_pmin}
 
 def gpu():
     try:
@@ -168,7 +182,9 @@ def header_live_line(g, live, hr, llm, width):
     if llama is not None or other is not None:
         split = f" | llama {llama if llama is not None else '-'} other {other if other is not None else '-'}"
     core = (f"VRAM {g.get('vram_used', '-')}/{g.get('vram_total', '-')}MiB{split} | "
-            f"tg {tg} t/s (3s {tg3}) | power {g.get('watt', '-')}W | "
+            f"tg {tg} t/s (3s {tg3})"
+            + (f" | acc {llm.get('draft_acc') * 100:.0f}%" if isinstance(llm.get("draft_acc"), (int, float)) else "")
+            + f" | power {g.get('watt', '-')}W | "
             f"temp {g.get('temp', '-')}C | util {g.get('util', '-')}% | hit {hit}")
     detail = llm.get("bottleneck_detail") or llm.get("bottleneck") or "-"
     tag = llm.get("bottleneck") or "-"

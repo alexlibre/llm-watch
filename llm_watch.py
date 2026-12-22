@@ -9,14 +9,14 @@ _ROOT = Path(__file__).resolve().parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from llm_watchlib.paths import (CALIB, EVENTS, LAST_GOOD, LAUNCHES, LLAMA, LOG_DIR, MODELS_DIR,
-                                OUT, POLL, PRESETS, SERVER_BIN, STATE, __version__)
+from llm_watchlib.paths import (CALIB, DEFAULT_DRAFT, DRAFTS, EVENTS, LAST_GOOD, LAUNCHES, LLAMA, LOG_DIR,
+                                MODELS_DIR, OUT, POLL, PRESETS, SERVER_BIN, STATE, __version__)
 from llm_watchlib.daemon import daemon
 from llm_watchlib.estimate import (bottleneck_advice, estimate_launch, fit_params, last_good_label,
                                    load_calib, load_last_good, profile_key, save_calib, save_last_good)
 from llm_watchlib.gguf import discover_models, inspect_model
-from llm_watchlib.launch import (FIELDS, build_argv, default_params, launch_server, load_launches,
-                                 log_launch, next_field, params_diff, params_from_fp, stop_server)
+from llm_watchlib.launch import (FIELDS, build_argv, default_params, find_draft, launch_server, load_launches,
+                                 log_launch, next_field, params_diff, params_from_fp, spec_on, stop_server)
 from llm_watchlib.logparse import LogReader, compact, log_oom, newest_log, oom_text, parse, wrap_log
 from llm_watchlib.report import fmt, fstats, mean_of, report
 from llm_watchlib.telemetry import (bottleneck_of, fingerprint, gpu, gpu_procs, header_live_line,

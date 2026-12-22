@@ -6,6 +6,7 @@ from pathlib import Path
 
 from llm_watchlib import paths
 from llm_watchlib.gguf import discover_models, inspect_model
+from llm_watchlib.launch import find_draft, spec_on
 from llm_watchlib.paths import MODELS_DIR, VRAM_MARGIN_MIB, KV_BPE
 
 def _layer_of(name):
@@ -63,7 +64,13 @@ def estimate_launch(p, gpu=None, sysinfo=None):
     ubatch = int(p.get("ubatch") or 512)
     compute = int((128 + ubatch * n_embd * 32 / 1024 / 1024) * 1024 * 1024)
     overhead = 384 * 1024 * 1024
-    vram = weights_gpu + kv_bytes + idx_bytes + ssm_bytes + cache_bytes + compute + overhead
+    draft_bytes = 0
+    if spec_on(p):
+        draft = p.get("draft") or find_draft()
+        try: draft_bytes = Path(draft).stat().st_size
+        except Exception: draft_bytes = 411 * 1024 * 1024
+        draft_bytes += 128 * 1024 * 1024
+    vram = weights_gpu + kv_bytes + idx_bytes + ssm_bytes + cache_bytes + compute + overhead + draft_bytes
     ram = weights_cpu + (0 if p.get("load_mode") == "mmap" else weights_cpu)
     def mib(b): return int(round(b / 1024 / 1024))
     raw_mib = mib(vram)
@@ -85,6 +92,7 @@ def estimate_launch(p, gpu=None, sysinfo=None):
     rows = [
         ("GPU weights", mib(weights_gpu), False),
         ("GPU experts", mib(expert_gpu), False),
+        ("draft", mib(draft_bytes), False),
         ("KV cache", mib(kv_bytes), False),
         ("idx / SSM", mib(idx_bytes + ssm_bytes), False),
         ("MoE cache", mib(cache_bytes), False),
@@ -105,8 +113,8 @@ def estimate_launch(p, gpu=None, sysinfo=None):
         over = mib(vram) > usable
         tight = (not over) and head < VRAM_MARGIN_MIB
         rows.append(("VRAM headroom", head, over or tight))
-        rows[6] = ("VRAM estimate", mib(vram), over)
-        rows[11] = ("GPU usable", usable, over)
+        rows[7] = ("VRAM estimate", mib(vram), over)
+        rows[12] = ("GPU usable", usable, over)
     ram_mib = mib(weights_cpu)
     avail = sysinfo.get("avail")
     mmap = p.get("load_mode") == "mmap"
@@ -118,8 +126,9 @@ def estimate_launch(p, gpu=None, sysinfo=None):
             rows.append(("RAM note", "mmap", False))
         else:
             rows.append(("RAM headroom", int(avail) - ram_mib, ram_over))
+    spec = p.get("spec") or "off"
     note = (f"ctx {ctx} x parallel {parallel} x {p.get('kv_k')}/{p.get('kv_v')} x {n_kv_layers} KV layers"
-            f" | ngl {ngl} gpuExp {gpu_exp} cmoe {cmoe} | margin {VRAM_MARGIN_MIB} MiB | {calib_src}")
+            f" | ngl {ngl} gpuExp {gpu_exp} cmoe {cmoe} spec {spec} | margin {VRAM_MARGIN_MIB} MiB | {calib_src}")
     live_now = gpu.get("llama_mib")
     vs_live = "-"
     if live_now:
@@ -160,7 +169,7 @@ def profile_key(p):
     model = Path(str(p.get("model") or "")).name
     return "|".join(str(x) for x in (
         model, p.get("gpu_expert_layers"), int(bool(p.get("cmoe"))), p.get("ctx"),
-        p.get("ubatch"), p.get("kv_k"), p.get("ngl")))
+        p.get("ubatch"), p.get("kv_k"), p.get("ngl"), p.get("spec") or "off", p.get("spec_n") or 0))
 
 def load_calib():
     try: return json.loads(paths.CALIB.read_text()) if paths.CALIB.exists() else {}

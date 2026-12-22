@@ -391,7 +391,8 @@ def tui(stdscr):
                 if len(str(model)) > 28: model = str(model)[:27] + "…"
                 run_title = (f"{run.get('alias','-')}  {model}  pid={pid or '-'}  "
                              f"cmoe={run.get('cmoe')} cache={run.get('cache_mib')} gpuExp={run.get('gpu_expert_layers')} "
-                             f"ctx={run.get('ctx')} kv={run.get('kv')} ub={run.get('ubatch')}")
+                             f"ctx={run.get('ctx')} kv={run.get('kv')} ub={run.get('ubatch')} "
+                             f"spec={run.get('spec') or 'off'}")
             wbox(wh, 1, 0, 2, w, run_title, 4)
             wput(wh, 2, 2, header_live_line(g, live, hr, llm, w).ljust(max(0, w - 4)))
             wh.refresh()
@@ -429,6 +430,7 @@ def tui(stdscr):
                     (f"{llm.get('req_in', 0)}/{llm.get('req_gen', 0)}", "req in/out", 4),
                     (f"{mean_of(llm.get('decode', {})):.0f}", "dec t/s mean", 1), (f"{mean_of(pc):.0f}", "pre cold t/s", 4),
                     (f"{mean_of(pw):.0f}", "pre warm t/s", 4), (f"{(hr*100) if hr is not None else 0:.0f}%", "cache hit", 1),
+                    (f"{llm.get('draft_acc') * 100:.0f}%" if isinstance(llm.get("draft_acc"), (int, float)) else "-", "draft acc", 5),
                     (f"{llm.get('fill',0):.0f}%", "ctx fill", 4), (f"{llm.get('cold',0)}/{llm.get('warm',0)}", "cold/warm", 6),
                     (f"{llm.get('graphs','-')}", "graphs reused", 6), (f"{llm.get('reallocs','-')}", "reallocs", 2),
                     (f"{srv.get('processing','-')}", "queue", 5), (f"{pr.get('cpu','-')}%", "llama CPU", 2),
@@ -440,7 +442,8 @@ def tui(stdscr):
                 short = {"req tg t/s": "req tg", "req in/out": "req tok", "dec t/s mean": "dec mean",
                          "pre cold t/s": "pre cold", "pre warm t/s": "pre warm", "graphs reused": "graphs",
                          "SSD r MB/s": "SSD r", "PCIe tx MB/s": "PCIe tx", "RAM avail MiB": "RAM MiB",
-                         "req task": "task", "req phase": "phase", "llama CPU": "CPU", "cache hit": "hit"}
+                         "req task": "task", "req phase": "phase", "llama CPU": "CPU", "cache hit": "hit",
+                         "draft acc": "acc"}
                 if compact and phase == "idle":
                     facts[1] = ("idle", "phase", 4)
                 step = 1 if compact else 3
@@ -522,7 +525,8 @@ def tui(stdscr):
                 wbox(wr, 0, 0, Hr, Wr, "COMMAND / STATUS / LIVE / MEMORY", 5)
                 yy = 1
                 short_cmd = (f"{Path(params['model']).name}  gpuExp {params['gpu_expert_layers']}  "
-                             f"ctx {params['ctx']}  ub {params['ubatch']}  kv {params['kv_k']}  ngl {params['ngl']}")
+                             f"ctx {params['ctx']}  ub {params['ubatch']}  kv {params['kv_k']}  ngl {params['ngl']}"
+                             f"  spec {params.get('spec') or 'off'}")
                 wput(wr, yy, 1, short_cmd[:Wr - 3].ljust(Wr - 3), curses.color_pair(6)); yy += 1
                 if cmd_expanded:
                     cmd = shlex.join(build_argv(params))

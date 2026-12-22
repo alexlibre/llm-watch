@@ -176,7 +176,8 @@ def daemon(poll=POLL):
                    "prefill_cold": stats["prefill_cold"], "prefill_warm": stats["prefill_warm"],
                    "phase": phase or "idle", "task": live.get("task"),
                    "req_gen": cur.get("gen_cur") or 0, "req_in": cur.get("ctx_base") or 0,
-                   "prefill_last": cur.get("prefill_last")}
+                   "prefill_last": cur.get("prefill_last"),
+                   "draft_acc": cur.get("draft_acc"), "draft_mean": cur.get("draft_mean")}
             state = {"ts": now, "version": __version__, "run": cur.get("run", {}), "gpu": g,
                      "live": {"task": live.get("task"), "tg": tg_v, "tg_3s": live.get("tg_3s") if phase == "decode" else 0},
                      "hist": rings, "stats": stats, "cache_hit_rate": hit, "progress": cur.get("progress"),

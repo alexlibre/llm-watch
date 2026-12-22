@@ -9,8 +9,18 @@ from pathlib import Path
 
 from llm_watchlib import paths
 from llm_watchlib.gguf import discover_models
-from llm_watchlib.paths import LLAMA, LOG_DIR, SERVER_BIN
+from llm_watchlib.paths import DEFAULT_DRAFT, DRAFTS, LLAMA, LOG_DIR, SERVER_BIN
 from llm_watchlib.telemetry import proc_state, reap_children, server_pid
+
+def find_draft():
+    if DEFAULT_DRAFT.exists(): return str(DEFAULT_DRAFT)
+    if DRAFTS.is_dir():
+        hits = sorted(p for p in DRAFTS.glob("*.gguf") if "dflash" in p.name.lower())
+        if hits: return str(hits[0])
+    return ""
+
+def spec_on(p):
+    return str((p or {}).get("spec") or "off") == "dflash2"
 
 def params_from_fp(fp):
     p = default_params()
@@ -19,7 +29,8 @@ def params_from_fp(fp):
     if fp.get("alias") and fp["alias"] != "?": p["alias"] = fp["alias"]
     for src, dst in (("ngl", "ngl"), ("gpu_expert_layers", "gpu_expert_layers"), ("cache_mib", "cache_mib"),
                      ("ctx", "ctx"), ("ubatch", "ubatch"), ("parallel", "parallel"), ("batch", "batch"),
-                     ("cache_reuse", "cache_reuse"), ("port", "port")):
+                     ("cache_reuse", "cache_reuse"), ("port", "port"),
+                     ("spec_n", "spec_n"), ("spec_pmin", "spec_pmin")):
         if src in fp and fp[src] is not None: p[dst] = fp[src]
     if fp.get("kv") and fp["kv"] != "?": p["kv_k"] = fp["kv"]
     if fp.get("kv_v") and fp["kv_v"] != "?": p["kv_v"] = fp["kv_v"]
@@ -28,6 +39,9 @@ def params_from_fp(fp):
     if "cmoe" in fp: p["cmoe"] = bool(fp.get("cmoe"))
     if "exps_cpu" in fp: p["exps_cpu"] = bool(fp.get("exps_cpu"))
     if "lazy" in fp: p["lazy"] = bool(fp.get("lazy"))
+    p["spec"] = fp.get("spec") if fp.get("spec") in ("off", "dflash2") else "off"
+    if fp.get("draft"): p["draft"] = fp["draft"]
+    elif p["spec"] == "off" and not p.get("draft"): p["draft"] = find_draft()
     return p
 
 def params_diff(params, fp):
@@ -35,12 +49,12 @@ def params_diff(params, fp):
     live = params_from_fp(fp)
     keys = ("model", "ngl", "gpu_expert_layers", "exps_cpu", "cmoe", "cache_mib", "ctx",
             "kv_k", "kv_v", "batch", "ubatch", "parallel", "fa", "load_mode", "lazy",
-            "cache_reuse", "port")
+            "cache_reuse", "port", "spec", "draft", "spec_n", "spec_pmin")
     diff = []
     for k in keys:
         a, b = params.get(k), live.get(k)
-        if k == "model":
-            a, b = Path(str(a)).name, Path(str(b)).name
+        if k in ("model", "draft"):
+            a, b = Path(str(a or "")).name, Path(str(b or "")).name
         if a != b: diff.append(k)
     return diff
 
@@ -61,6 +75,10 @@ FIELDS = [
  ("load_mode", "load-mode", "select", ["mmap", "none"]), ("lazy", "lazy-mode", "bool"),
  ("cache_reuse", "cache-reuse", "int", 64, 0, 4096),
  ("threads", "threads", "int", 1, 1, 32), ("threads_batch", "threads-batch", "int", 1, 1, 32),
+ ("spec", "speculative", "select", ["off", "dflash2"]),
+ ("draft", "draft model", "str"),
+ ("spec_n", "spec-draft-n-max", "int", 1, 1, 16),
+ ("spec_pmin", "spec-draft-p-min", "float", 0.05, 0.0, 1.0),
  ("_sampling", "SAMPLING", "sep"),
  ("n_predict", "n predict", "int", 1024, 256, 65536),
  ("temp", "temp", "float", 0.05, 0.0, 2.0), ("top_p", "top-p", "float", 0.05, 0.0, 1.0),
@@ -94,7 +112,8 @@ def default_params(fp=None):
          "kv_k": "q8_0", "kv_v": "q8_0", "batch": 2048, "ubatch": 1024, "threads": 8, "threads_batch": 16,
          "parallel": 1, "fa": "on", "load_mode": "mmap", "lazy": True, "cache_reuse": 256,
          "n_predict": 16384, "temp": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "port": 8080,
-         "host": "127.0.0.1"}
+         "host": "127.0.0.1", "spec": "dflash2" if find_draft() else "off",
+         "draft": find_draft(), "spec_n": 4, "spec_pmin": 0.0}
     if fp:
         for k in ("ctx", "ubatch", "cache_mib"):
             if fp.get(k): p[k] = fp[k]
@@ -102,6 +121,10 @@ def default_params(fp=None):
         if fp.get("gpu_expert_layers") is not None: p["gpu_expert_layers"] = fp["gpu_expert_layers"]
         p["cmoe"] = bool(fp.get("cmoe")); p["exps_cpu"] = bool(fp.get("exps_cpu"))
         if fp.get("alias") and fp["alias"] != "?": p["alias"] = fp["alias"]
+        p["spec"] = fp.get("spec") if fp.get("spec") in ("off", "dflash2") else "off"
+        if fp.get("draft"): p["draft"] = fp["draft"]
+        if fp.get("spec_n") is not None: p["spec_n"] = fp["spec_n"]
+        if fp.get("spec_pmin") is not None: p["spec_pmin"] = fp["spec_pmin"]
     return p
 
 def build_argv(p):
@@ -121,6 +144,12 @@ def build_argv(p):
     ot.append("per_layer_token_embd=CPU")
     a += ["-ot", ",".join(ot)]
     if p["cmoe"]: a += ["-cmoe", "--moe-cache-mib", str(p["cache_mib"]), "--moe-cache-cpu-share", str(p["cache_share"])]
+    if spec_on(p):
+        draft = p.get("draft") or find_draft()
+        a += ["-md", draft, "--spec-type", "draft-dflash2",
+              "--spec-draft-n-max", str(int(p.get("spec_n") or 4)),
+              "--spec-draft-p-min", str(p.get("spec_pmin") if p.get("spec_pmin") is not None else 0),
+              "--spec-draft-ngl", "99"]
     return a
 
 def stop_server():
@@ -141,6 +170,11 @@ def stop_server():
 
 def launch_server(p):
     p = dict(p); p["alias"] = re.sub(r"[^A-Za-z0-9._-]", "_", p["alias"])[:64]
+    if spec_on(p):
+        draft = p.get("draft") or find_draft()
+        if not draft or not Path(draft).is_file():
+            raise FileNotFoundError(f"DFlash2 draft not found: {draft or DEFAULT_DRAFT}")
+        p["draft"] = draft
     stop_server()
     argv = build_argv(p)
     lf = open(LOG_DIR / (p["alias"] + ".log"), "ab")

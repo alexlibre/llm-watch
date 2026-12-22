@@ -4,7 +4,7 @@
 
 ![llm-watch launch](docs/screenshot2.png)
 
-Status: **beta** (v0.1.0b2) — API, keys, and layout may still change.
+Status: **beta** (v0.1.0b3) — API, keys, and layout may still change.
 
 htop-like terminal monitor and launch control for a `llama.cpp` server,
 tuned for MoE-offload setups (limited VRAM, experts on CPU, dynamic MoE
@@ -20,7 +20,8 @@ Full reference: **[docs/manual.md](docs/manual.md)**.
   graphs reused, reallocs, queue, llama CPU, SSD read, PCIe TX, RAM
   available, IO PSI); detailed bottleneck that still fits the header.
 - **Launch:** editable server parameters (ngl, GPU expert layers, `-cmoe`
-  and MoE cache, KV type, ubatch, threads, sampling); command preview;
+  and MoE cache, KV type, ubatch, threads, sampling, DFlash2 draft);
+  command preview;
   live VRAM/RAM estimate from the current fields, compared with usable GPU
   memory after other apps, with overflow in red; crash logs wrap and call
   out CUDA OOM; model picker dialog; presets; export `.sh`; start, stop,
@@ -137,6 +138,7 @@ runs the TUI.
 | `watch/launches.jsonl` | Launch planned / ok / oom journal |
 | `watch/last_good.json` | Last successful loaded profile |
 | `watch/launch-command.sh` | Last exported command |
+| `drafts/*.gguf` | DFlash2 draft models. Launch looks here, not under `models/`. |
 | `models/` | GGUF discovery for Launch |
 | `build/bin/llama-server` | Launch binary |
 

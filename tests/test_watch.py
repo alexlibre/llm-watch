@@ -74,7 +74,7 @@ class EstimateTests(unittest.TestCase):
     def _params(self, model):
         p = lw.default_params()
         p.update({"model": str(model), "ubatch": 512, "gpu_expert_layers": 6,
-                  "ctx": 86016, "ngl": 99, "exps_cpu": True, "cmoe": False})
+                  "ctx": 86016, "ngl": 99, "exps_cpu": True, "cmoe": False, "spec": "off"})
         return p
 
     def test_iq4_tight_not_overflow(self):
@@ -146,7 +146,7 @@ class FitTests(unittest.TestCase):
     def _params(self, model):
         p = lw.default_params()
         p.update({"model": str(model), "ubatch": 512, "gpu_expert_layers": 6,
-                  "ctx": 86016, "ngl": 99, "exps_cpu": True, "cmoe": False, "cache_mib": 0})
+                  "ctx": 86016, "ngl": 99, "exps_cpu": True, "cmoe": False, "cache_mib": 0, "spec": "off"})
         return p
 
     def test_iq4_already_fits(self):
@@ -242,12 +242,95 @@ class AdviceTests(unittest.TestCase):
             self.skipTest("IQ4 GGUF missing")
         p = lw.default_params()
         p.update({"model": str(IQ4), "ubatch": 512, "gpu_expert_layers": 6, "ctx": 86016,
-                  "ngl": 99, "exps_cpu": True, "cmoe": False, "cache_mib": 0})
+                  "ngl": 99, "exps_cpu": True, "cmoe": False, "cache_mib": 0, "spec": "off"})
         g = {"vram_total": 8151, "vram_used": 7558, "llama_mib": 6216, "other_mib": 1342}
         adv = lw.bottleneck_advice("CPU-experts", p, g, {"avail": 19000})
         self.assertIsNotNone(adv)
         if adv.get("params"):
             self.assertFalse(lw.estimate_launch(adv["params"], g, {"avail": 19000})["over"])
+
+
+class SpecTests(unittest.TestCase):
+    def setUp(self):
+        self._calib = lwpaths.CALIB
+        lwpaths.CALIB = Path(tempfile.mkdtemp()) / "calib.json"
+
+    def tearDown(self):
+        lwpaths.CALIB = self._calib
+
+    def test_dflash_name_is_not_a_main_model(self):
+        names = [m.name.lower() for m in lw.discover_models()]
+        self.assertFalse(any("dflash" in n for n in names))
+
+    def test_build_argv_adds_dflash2_flags(self):
+        p = lw.default_params()
+        p.update({"spec": "dflash2", "draft": "/tmp/dflash2-Qwen4.gguf", "spec_n": 4, "spec_pmin": 0.0})
+        argv = lw.build_argv(p)
+        self.assertIn("-md", argv)
+        self.assertEqual(argv[argv.index("-md") + 1], "/tmp/dflash2-Qwen4.gguf")
+        self.assertEqual(argv[argv.index("--spec-type") + 1], "draft-dflash2")
+        self.assertEqual(argv[argv.index("--spec-draft-n-max") + 1], "4")
+        self.assertEqual(argv[argv.index("--spec-draft-p-min") + 1], "0.0")
+        self.assertEqual(argv[argv.index("--spec-draft-ngl") + 1], "99")
+
+    def test_build_argv_skips_draft_when_spec_off(self):
+        p = lw.default_params()
+        p["spec"] = "off"
+        argv = lw.build_argv(p)
+        self.assertNotIn("-md", argv)
+        self.assertNotIn("--spec-type", argv)
+
+    def test_fingerprint_reads_dflash2(self):
+        args = ("/bin/llama-server\0--model\0/m.gguf\0--alias\0a\0-md\0/d/dflash2.gguf\0"
+                "--spec-type\0draft-dflash2\0--spec-draft-n-max\0\x34\0--spec-draft-p-min\0\x30\0")
+        # fingerprint reads /proc/<pid>/cmdline; parse the same join used after decode
+        from llm_watchlib.telemetry import fingerprint as fp_fn
+        import llm_watchlib.telemetry as tel
+        orig = tel.Path
+        class Fake:
+            def __init__(self, p): self.p = p
+            def read_bytes(self): return args.encode()
+        tel.Path = lambda p: Fake(p)
+        try:
+            fp = fp_fn(1)
+        finally:
+            tel.Path = orig
+        self.assertEqual(fp["spec"], "dflash2")
+        self.assertEqual(fp["draft"], "/d/dflash2.gguf")
+        self.assertEqual(fp["spec_n"], 4)
+        self.assertEqual(fp["spec_pmin"], 0.0)
+        p = lw.params_from_fp(fp)
+        self.assertEqual(p["spec"], "dflash2")
+        self.assertEqual(lw.params_diff(p, fp), [])
+
+    def test_draft_increases_vram_estimate(self):
+        if not IQ4.exists():
+            self.skipTest("IQ4 GGUF missing")
+        g = {"vram_total": 8151, "vram_used": 1342, "llama_mib": 0, "other_mib": 1342}
+        base = lw.default_params()
+        base.update({"model": str(IQ4), "ubatch": 512, "gpu_expert_layers": 6, "ctx": 86016,
+                     "ngl": 99, "exps_cpu": True, "cmoe": False, "spec": "off"})
+        spec = dict(base); spec["spec"] = "dflash2"
+        draft = Path(tempfile.mkdtemp()) / "dflash2.gguf"
+        draft.write_bytes(b"x" * (8 * 1024 * 1024))
+        spec["draft"] = str(draft)
+        off = lw.estimate_launch(base, g, {"avail": 19000})
+        on = lw.estimate_launch(spec, g, {"avail": 19000})
+        self.assertGreater(on["vram_mib"], off["vram_mib"])
+        self.assertNotEqual(lw.profile_key(base), lw.profile_key(spec))
+
+    def test_missing_draft_refuses_launch(self):
+        p = lw.default_params()
+        p.update({"spec": "dflash2", "draft": "/tmp/missing-dflash2.gguf"})
+        with self.assertRaises(FileNotFoundError):
+            lw.launch_server(p)
+
+    def test_draft_acceptance_is_parsed(self):
+        cur, pending = {}, {}
+        lw.parse("slot print_timing: id  0 | task 12 | draft acceptance = 0.62500 (    10 accepted /    16 generated), mean len =  3.50",
+                 cur, pending)
+        self.assertEqual(cur.get("draft_acc"), 0.625)
+        self.assertEqual(cur.get("draft_mean"), 3.5)
 
 
 class LaunchLogTests(unittest.TestCase):

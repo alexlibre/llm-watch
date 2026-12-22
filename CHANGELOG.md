@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.0b3
+- Launch can start `llama-server` with DFlash2: `--spec-type draft-dflash2`,
+  `-md` from `$LLAMA_DIR/drafts`, `--spec-draft-n-max` 4, `--spec-draft-p-min` 0,
+  and the draft on the GPU. The VRAM estimate includes the draft file plus
+  buffers. Monitor shows draft acceptance from the server log.
+
 ## v0.1.0b2
 - Live prefill tok/s now follows the server log or processed/elapsed.
   A one-second `/slots` ubatch jump is no longer drawn as 1024–2062 t/s.

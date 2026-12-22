@@ -21,6 +21,7 @@ RE = {
  "ctx":   re.compile(r"n_ctx_slot = (\d+)"),
  "release": re.compile(r"stop processing: n_tokens = (\d+)"),
  "reuse_dis": re.compile(r"cache_reuse is not supported"),
+ "draft": re.compile(r"draft acceptance = ([\d.]+) \(\s*(\d+) accepted /\s*(\d+) generated\), mean len =\s*([\d.]+)"),
 }
 
 def compact(raw):
@@ -54,6 +55,8 @@ def compact(raw):
     s = re.sub(r"exiting due to model loading error", "EXIT: model loading error", s)
     s = re.sub(r"failed to fit params to free device memory:.*",
                "fit: params exceed free device memory", s)
+    s = re.sub(r"draft acceptance = ([\d.]+) \(\s*(\d+) accepted /\s*(\d+) generated\), mean len =\s*([\d.]+)",
+               lambda m: f"draft acc {float(m.group(1))*100:.0f}% {m.group(2)}/{m.group(3)} mean {m.group(4)}", s)
     if "OOM:" in s:
         parts = s.split()
         lv = parts[0] if parts and parts[0] in ("I", "W", "E", "D") else ""
@@ -138,6 +141,10 @@ def parse(line, cur, pending):
         t = int(m.group(1)); cur.setdefault("tasks", {}).setdefault(t, {})
         cur["tasks"][t]["realloc_changed"] = int(m.group(3)); cur["reallocs"] = int(m.group(2))
         return {"type": "alert", "kind": "vram_realloc_changed", "task": t} if int(m.group(3)) > 0 else None
+    m = RE["draft"].search(line)
+    if m:
+        cur["draft_acc"] = float(m.group(1)); cur["draft_mean"] = float(m.group(4))
+        return None
     m = RE["eval"].search(line)
     if m:
         t = int(m.group(1)); tk = cur.get("tasks", {}).pop(t, {}); sim = pending.pop("sim", None)
