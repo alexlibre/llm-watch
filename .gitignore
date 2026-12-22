@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.bak-*
+watch/
+logs/
+state.json
+events.jsonl
+presets.json

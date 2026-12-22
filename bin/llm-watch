@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
+PY="${LLM_WATCH_PY:-$HOME/.local/lib/llm-watch/llm_watch.py}"
+[ -f "$PY" ] || PY="$LLAMA_DIR/tools/llm_watch.py"
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl --user is-active --quiet llm-watch.service 2>/dev/null || \
+    systemctl --user start llm-watch.service 2>/dev/null || true
+fi
+for _ in 1 2 3 4 5 6; do [ -f "$LLAMA_DIR/watch/state.json" ] && break; sleep 0.5; done
+exec python3 "$PY" "${@:-tui}"

@@ -1,0 +1,10 @@
+[Unit]
+Description=llm-watch daemon (llama.cpp server telemetry)
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 "@PY@" daemon
+Restart=on-failure
+RestartSec=2
+Environment="LLAMA_DIR=@LLAMA@"
+[Install]
+WantedBy=default.target
