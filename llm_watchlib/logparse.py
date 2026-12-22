@@ -99,7 +99,7 @@ def parse(line, cur, pending):
     if m: pending["sim"] = float(m.group(1)); return None
     if RE["lru"].search(line): pending["sim"] = 0.0; return None
     if "launch_slot_" in line:
-        cur["phase"] = "prefill"; cur.pop("prefill_live", None); return None
+        cur["phase"] = "prefill"; cur.pop("prefill_live", None); cur["prefill_begin"] = True; return None
     m = RE["load"].search(line)
     if m:
         cur.pop("oom", None)

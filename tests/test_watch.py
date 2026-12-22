@@ -12,6 +12,7 @@ SPEC = importlib.util.spec_from_file_location("llm_watch", ROOT / "llm_watch.py"
 lw = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lw)
 from llm_watchlib import paths as lwpaths
+from llm_watchlib.daemon import honest_prefill_tps
 
 IQ4 = Path.home() / "llama.cpp/models/qwen4-35b-a3b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 Q4 = Path.home() / "llama.cpp/models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
@@ -184,6 +185,44 @@ class LogReaderTests(unittest.TestCase):
         self.assertEqual(cur.get("phase"), "prefill")
         self.assertIsNone(cur.get("prefill_live"))
         self.assertEqual(cur.get("prefill_last"), 3.03)
+        self.assertTrue(cur.get("prefill_begin"))
+
+    def test_progress_line_keeps_server_rate(self):
+        cur, pending = {}, {}
+        line = "task 58051 | prompt processing, n_tokens =  10275, progress = 0.89, t = 136.29 s / 75.39 tokens per second"
+        lw.parse(line, cur, pending)
+        self.assertEqual(cur.get("prefill_live"), 75.39)
+        self.assertEqual(cur.get("phase"), "prefill")
+
+
+class PrefillRateTests(unittest.TestCase):
+    def test_ubatch_jump_is_not_live_rate(self):
+        # 1s polls: processed stays, then jumps by one ubatch
+        t0 = 100.0
+        rates = []
+        start = 100
+        series = [(101.0, 100), (102.0, 1124), (103.0, 1124), (104.0, 2148)]
+        hold = 0
+        for now, processed in series:
+            rate = honest_prefill_tps("prefill", None, processed, start, t0, now, hold)
+            if rate: hold = rate
+            rates.append(rate)
+        self.assertTrue(all(r < 800 for r in rates))
+        self.assertNotIn(1024, rates)
+        self.assertNotIn(1024.0, rates)
+        self.assertAlmostEqual(rates[-1], (2148 - 100) / 4.0, places=1)
+
+    def test_log_rate_beats_slot_spike(self):
+        rate = honest_prefill_tps("prefill", 75.39, 2148, 100, 100.0, 101.0, 0)
+        self.assertEqual(rate, 75.39)
+
+    def test_last_comes_from_prompt_eval_not_tail(self):
+        cur, pending = {}, {}
+        lw.parse("task 48658 | prompt eval time = 40163.94 ms / 11121 tokens ( 3.61 ms per token, 276.89 tokens per second)", cur, pending)
+        self.assertEqual(cur.get("prefill_last"), 276.89)
+        live = honest_prefill_tps("decode", 3.9, 11121, 0, 100.0, 140.0, 3.9)
+        self.assertEqual(live, 0)
+        self.assertEqual(cur.get("prefill_last"), 276.89)
 
 
 class AdviceTests(unittest.TestCase):

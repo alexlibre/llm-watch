@@ -4,7 +4,7 @@
 
 ![llm-watch launch](docs/screenshot2.png)
 
-Status: **beta** (v0.1.0b1) — API, keys, and layout may still change.
+Status: **beta** (v0.1.0b2) — API, keys, and layout may still change.
 
 htop-like terminal monitor and launch control for a `llama.cpp` server,
 tuned for MoE-offload setups (limited VRAM, experts on CPU, dynamic MoE

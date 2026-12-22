@@ -20,6 +20,20 @@ def bump(d, val, buckets):
     for i, (lo, hi) in enumerate(zip(buckets, buckets[1:])):
         if lo <= val < hi: d["hist"][i] += 1; break
 
+def honest_prefill_tps(phase, log_tps, processed, start_processed, t0, now, hold=0):
+    """Live prefill t/s from the server log, else tokens/elapsed. Never slot delta/1s."""
+    if phase != "prefill":
+        return 0
+    if log_tps:
+        return float(log_tps)
+    if t0 and now > t0 and isinstance(processed, int) and isinstance(start_processed, int):
+        elapsed = now - t0
+        done = processed - start_processed
+        # llama-server prints progress after 3s; before that a 1s ubatch jump is not a rate
+        if elapsed >= 3 and done > 0:
+            return round(done / elapsed, 1)
+    return hold or 0
+
 def daemon(poll=POLL):
     cur = {"tasks": {}, "live": {}}; pending = {}
     rings = {k: [] for k in ("tg", "prefill", "watt", "util", "temp", "vram", "cpu", "ssd_r", "tx")}
@@ -30,6 +44,7 @@ def daemon(poll=POLL):
     last_pid = None; next_poll = float(int(time.time()) + 1); prev = {}; prev_t = time.time()
     stable_since = None; calibrated_key = None
     prev_tok = {}; port = 8080
+    prefill_t0 = None; prefill_p0 = None; prefill_hold = 0
     while True:
         p = newest_log()
         if p and (fh is None or p.stat().st_ino != ino or p.stat().st_size < (fh.tell() if fh else 0)):
@@ -104,9 +119,6 @@ def daemon(poll=POLL):
             nxt = slot0.get("next_token")
             if isinstance(nxt, list) and nxt:
                 decoded = nxt[0].get("n_decoded")
-            if isinstance(processed, int) and prev_tok.get("slot_pre") is not None and dt > 0:
-                dlt = processed - prev_tok["slot_pre"]
-                if dlt > 0: srv["prompt_tps"] = round(dlt / dt, 1)
             if isinstance(decoded, int) and prev_tok.get("slot_dec") is not None and dt > 0:
                 dlt = decoded - prev_tok["slot_dec"]
                 if dlt > 0: srv["pred_tps"] = round(dlt / dt, 1)
@@ -120,8 +132,6 @@ def daemon(poll=POLL):
                 pt = mv("prompt_tokens_total")
                 pd = mv("predicted_tokens_total")
                 if pd is None: pd = mv("tokens_predicted_total")
-                if pt is not None and prev_tok.get("pt") is not None and dt > 0 and not srv.get("prompt_tps"):
-                    srv["prompt_tps"] = round((pt - prev_tok["pt"]) / dt, 1)
                 if pd is not None and prev_tok.get("pd") is not None and dt > 0 and not srv.get("pred_tps"):
                     srv["pred_tps"] = round((pd - prev_tok["pd"]) / dt, 1)
                 prev_tok["pt"], prev_tok["pd"] = pt, pd
@@ -131,12 +141,14 @@ def daemon(poll=POLL):
             tg_v = live.get("tg") if phase == "decode" else 0
             if not tg_v and phase == "decode":
                 tg_v = srv.get("pred_tps") or 0
-            pre_v = cur.get("prefill_live") if phase == "prefill" else 0
-            if phase == "prefill" and srv.get("prompt_tps"):
-                pre_v = srv.get("prompt_tps"); cur["prefill_live"] = pre_v
-            elif phase == "prefill" and cur.get("prefill_live"):
-                pre_v = cur.get("prefill_live")
-            if pre_v: cur["prefill_last"] = pre_v
+            if cur.pop("prefill_begin", None) or (phase == "prefill" and prefill_t0 is None):
+                prefill_t0 = now; prefill_p0 = processed if isinstance(processed, int) else 0; prefill_hold = 0
+            if phase != "prefill":
+                prefill_t0 = None; prefill_p0 = None; prefill_hold = 0
+            pre_v = honest_prefill_tps(phase, cur.get("prefill_live"), processed, prefill_p0, prefill_t0, now, prefill_hold)
+            if phase == "prefill" and pre_v:
+                prefill_hold = pre_v
+                srv["prompt_tps"] = pre_v
             if phase == "decode" and not tg_v and cur.get("live", {}).get("tg"):
                 tg_v = cur["live"]["tg"]
             for k, v in (("tg", tg_v), ("prefill", pre_v),

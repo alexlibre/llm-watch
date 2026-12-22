@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.0b2
+- Live prefill tok/s now follows the server log or processed/elapsed.
+  A one-second `/slots` ubatch jump is no longer drawn as 1024–2062 t/s.
+
 ## v0.1.0b1 (first beta)
 - Install and the wrapper restart the daemon when the module version changes.
   The daemon writes `version` into `state.json`; the TUI marks a mismatch.

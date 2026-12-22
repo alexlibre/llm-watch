@@ -1,6 +1,6 @@
 # llm-watch manual
 
-Version **0.1.0b1** (beta). Layout, keys, and flags may still change.
+Version **0.1.0b2** (beta). Layout, keys, and flags may still change.
 
 llm-watch is a terminal monitor and launch controller for a `llama.cpp`
 `llama-server` process. It is built for MoE offload on machines with limited
@@ -163,7 +163,7 @@ llm-watch [--version] [--poll SECONDS] {daemon,tui,report}
 | `llm-watch` or `llm-watch tui` | Curses interface. |
 | `llm-watch daemon` | Telemetry loop. `--poll` sets the sample interval in seconds (default `1.0`). |
 | `llm-watch report` | Print a profile table from `events.jsonl`. |
-| `llm-watch --version` | Print `llm-watch 0.1.0b1`. |
+| `llm-watch --version` | Print `llm-watch 0.1.0b2`. |
 
 The TUI needs a running daemon (or a fresh `state.json`) for charts, GPU
 numbers, and the session bar. The log pane reads `logs/` directly.
@@ -493,13 +493,13 @@ model, gpuExp, ctx, ubatch, estimate, live MiB, and outcome `planned` /
 | --- | --- |
 | `tg` | Instant decode tokens per second from the live `n_gen` log line, or from `/metrics` predicted tokens while a slot is decoding |
 | `tg_3s` | Three-second decode rate from the same line |
-| prefill live | Tokens per second from slot prompt progress, `/metrics`, or the latest prompt-progress line |
-| prefill last | Last completed or live prefill rate; the chart title keeps this after the request |
+| prefill live | Tokens per second from the latest prompt-progress log line, otherwise processed tokens divided by elapsed prefill time |
+| prefill last | Rate from the completed `prompt eval time` line; the chart title keeps this after the request |
 | cache hit | Last 50 completed tasks, fraction with LCP `f_sim >= 0.9` |
 | ctx fill | `ctx_used / ctx`. `ctx` comes from `n_ctx_slot` or `--ctx-size` |
 | IN | `llamacpp:prompt_tokens_total` when `/metrics` is available, otherwise the sum of prefill tokens from completed tasks |
 | OUT | `llamacpp:predicted_tokens_total` or `llamacpp:tokens_predicted_total` when `/metrics` is available, otherwise the sum of decode tokens |
-| live prefill rate | Slot `n_prompt_tokens_processed` delta, then `/metrics` prompt tokens, then a prompt-progress log line |
+| live prefill rate | Prompt-progress log line from `llama-server`, otherwise `n_prompt_tokens_processed` divided by elapsed prefill time. A one-second slot or `/metrics` jump is not used |
 | cold / warm | Cold: LCP similarity below 0.5. Warm: every other completed task, including LRU selections (`f_sim = 0`) |
 | GPU util, power, temp, VRAM | First GPU reported by `nvidia-smi` |
 | PCIe tx | Last numeric fields of `nvidia-smi dmon -s t` |

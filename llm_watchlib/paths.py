@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-__version__ = "0.1.0b1"
+__version__ = "0.1.0b2"
 
 LLAMA = Path(os.environ.get("LLAMA_DIR", Path.home() / "llama.cpp"))
 LOG_DIR = LLAMA / "logs"; OUT = LLAMA / "watch"; OUT.mkdir(exist_ok=True)
