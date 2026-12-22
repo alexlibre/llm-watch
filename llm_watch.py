@@ -4,7 +4,7 @@ import os, sys, json, time, re, shlex, signal, subprocess, statistics, argparse,
 from pathlib import Path
 from collections import deque
 
-__version__ = "0.1.0a3"
+__version__ = "0.1.0a4"
 
 LLAMA = Path(os.environ.get("LLAMA_DIR", Path.home() / "llama.cpp"))
 LOG_DIR = LLAMA / "logs"; OUT = LLAMA / "watch"; OUT.mkdir(exist_ok=True)
@@ -63,14 +63,14 @@ def compact(raw):
                lambda m: f"load failed for {Path(m.group(1)).name}", s)
     s = re.sub(r"exiting due to model loading error", "EXIT: model loading error", s)
     s = re.sub(r"failed to fit params to free device memory:.*",
-               "OOM: params do not fit free device memory", s)
+               "fit: params exceed free device memory", s)
     if "OOM:" in s:
         parts = s.split()
         lv = parts[0] if parts and parts[0] in ("I", "W", "E", "D") else ""
         s = f"{lv} {s[s.find('OOM:'):]}".strip()
     return s.strip()
 
-OOM_RE = re.compile(r"out of memory|cudaMalloc failed|failed to allocate CUDA|KV cache did not fit|params do not fit free device memory|OOM:", re.I)
+OOM_RE = re.compile(r"out of memory|cudaMalloc failed|failed to allocate CUDA|KV cache did not fit|OOM:", re.I)
 OK_RE = re.compile(r"model loaded|server is listening|llama server listening|starting the main loop", re.I)
 
 def oom_text(oom):
@@ -684,13 +684,15 @@ def estimate_launch(p, gpu=None, sysinfo=None):
         ("other GPU apps", other if other is not None else "-", False),
         ("GPU usable", usable if usable is not None else "-", False),
         ("GPU used now", used if used is not None else "-", False),
+        ("llama VRAM now", int(llama_mib) if llama_mib else "-", False),
     ]
     over = False
+    tight = False
     if usable is not None:
-        need = mib(vram) + VRAM_MARGIN_MIB
         head = usable - mib(vram)
-        over = need > usable
-        rows.append(("VRAM headroom", head, over))
+        over = mib(vram) > usable
+        tight = (not over) and head < VRAM_MARGIN_MIB
+        rows.append(("VRAM headroom", head, over or tight))
         rows[6] = ("VRAM estimate", mib(vram), over)
         rows[9] = ("GPU usable", usable, over)
     ram_mib = mib(weights_cpu)
@@ -706,7 +708,7 @@ def estimate_launch(p, gpu=None, sysinfo=None):
             rows.append(("RAM headroom", int(avail) - ram_mib, ram_over))
     note = (f"ctx {ctx} x parallel {parallel} x {p.get('kv_k')}/{p.get('kv_v')} x {n_kv_layers} KV layers"
             f" | ngl {ngl} gpuExp {gpu_exp} cmoe {cmoe} | margin {VRAM_MARGIN_MIB} MiB")
-    return {"rows": rows, "over": over, "note": note, "parsed": bool(info),
+    return {"rows": rows, "over": over, "tight": tight, "note": note, "parsed": bool(info),
             "vram_mib": mib(vram), "usable": usable, "arch": (info or {}).get("arch") or "?"}
 
 FIELDS = [
@@ -1208,22 +1210,25 @@ def tui(stdscr):
                     wput(wr, yy, 1, est["note"][:Wr - 3].ljust(Wr - 3), curses.A_DIM); yy += 1
                 by_name = {r[0]: r for r in est["rows"]}
                 summary_names = ["VRAM estimate", "other GPU apps", "GPU usable", "VRAM headroom",
-                                 "GPU capacity", "GPU used now", "RAM mapped", "RAM weights",
+                                 "GPU capacity", "GPU used now", "llama VRAM now", "RAM mapped", "RAM weights",
                                  "RAM available", "RAM headroom", "RAM note"]
                 if Hr < 30:
                     summary_names = ["VRAM estimate", "other GPU apps", "GPU usable", "VRAM headroom"]
                     if not est["over"]:
                         summary_names += ["RAM mapped", "RAM weights", "RAM available", "RAM headroom"]
                 summary = [by_name[n] for n in summary_names if n in by_name]
-                detail = [r for r in est["rows"] if r[0] not in summary_names and r[0] not in ("GPU capacity", "GPU used now")]
+                detail = [r for r in est["rows"] if r[0] not in summary_names and r[0] not in ("GPU capacity", "GPU used now", "llama VRAM now")]
                 def put_row(name, val, bad):
                     nonlocal yy
                     if yy >= Hr - 1: return
-                    attr = curses.color_pair(3) | curses.A_BOLD if bad else curses.A_NORMAL
+                    attr = curses.A_NORMAL
+                    if bad and est["over"]: attr = curses.color_pair(3) | curses.A_BOLD
+                    elif bad: attr = curses.color_pair(2) | curses.A_BOLD
                     num = f"{val:>8}"
                     wput(wr, yy, 1, f"{name:<16}{num}".ljust(Wr - 3), attr); yy += 1
                 overflow_drawn = False
                 overflow_msg = "VRAM OVERFLOW: estimate exceeds usable GPU memory" if Wr >= 56 else "VRAM OVERFLOW: usable GPU"
+                tight_msg = f"VRAM TIGHT: headroom below {VRAM_MARGIN_MIB} MiB margin" if Wr >= 56 else "VRAM TIGHT: low headroom"
                 for name, val, bad in summary:
                     put_row(name, val, bad)
                     if name == "VRAM headroom" and est["over"]:
@@ -1231,6 +1236,10 @@ def tui(stdscr):
                             if yy >= Hr - 1: break
                             wput(wr, yy, 1, chunk.ljust(Wr - 3), curses.A_BOLD | curses.color_pair(3)); yy += 1
                         overflow_drawn = True
+                    elif name == "VRAM headroom" and est.get("tight"):
+                        for chunk in wrap_log(tight_msg, max(8, Wr - 3)):
+                            if yy >= Hr - 1: break
+                            wput(wr, yy, 1, chunk.ljust(Wr - 3), curses.A_BOLD | curses.color_pair(2)); yy += 1
                 if est["over"] and not overflow_drawn:
                     for chunk in wrap_log(overflow_msg, max(8, Wr - 3)):
                         if yy >= Hr - 1: break

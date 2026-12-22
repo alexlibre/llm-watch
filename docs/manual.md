@@ -1,6 +1,6 @@
 # llm-watch manual
 
-Version **0.1.0a3** (alpha). Layout, keys, and flags may change.
+Version **0.1.0a4** (alpha). Layout, keys, and flags may change.
 
 llm-watch is a terminal monitor and launch controller for a `llama.cpp`
 `llama-server` process. It is built for MoE offload on machines with limited
@@ -149,7 +149,7 @@ llm-watch [--version] [--poll SECONDS] {daemon,tui,report}
 | `llm-watch` or `llm-watch tui` | Curses interface. |
 | `llm-watch daemon` | Telemetry loop. `--poll` sets the sample interval in seconds (default `1.0`). |
 | `llm-watch report` | Print a profile table from `events.jsonl`. |
-| `llm-watch --version` | Print `llm-watch 0.1.0a3`. |
+| `llm-watch --version` | Print `llm-watch 0.1.0a4`. |
 
 The TUI needs a running daemon (or a fresh `state.json`) for charts, GPU
 numbers, and the session bar. The log pane reads `logs/` directly.
@@ -345,12 +345,14 @@ Indexer and SSM state, MoE cache MiB, and a compute/CUDA allowance are
 added separately.
 
 The summary shows estimated VRAM, other GPU apps, usable GPU memory
-(capacity minus those apps), current GPU use, and headroom. Overflow is
-true when the estimate plus a 256 MiB margin exceeds usable GPU memory.
-Those rows and a `VRAM OVERFLOW` line are drawn in red. RAM rows show
-mapped or resident weights versus `MemAvailable`. The numbers are a
-planning estimate, not a substitute for a real load. After a load crash
-the status line reports `OOM:` and the CUDA allocation that failed.
+(capacity minus those apps), current GPU use, live llama VRAM, and
+headroom. Overflow is true when the estimate exceeds usable GPU memory.
+Those rows and a `VRAM OVERFLOW` line are drawn in red. If the estimate
+still fits but headroom is below 256 MiB, the headroom row and a
+`VRAM TIGHT` line are drawn in yellow. RAM rows show mapped or resident
+weights versus `MemAvailable`. The numbers are a planning estimate, not a
+substitute for a real load. After a load crash the status line reports
+`OOM:` and the CUDA allocation that failed.
 
 ### Generated command
 
@@ -512,7 +514,7 @@ Compaction:
 - total time → `total <s>s <tok>tok`
 - graphs / reallocs / LCP / LRU / stop / task start shortened similarly.
 - CUDA malloc / buffer alloc / KV cache failures → `E OOM: …`
-- `failed to fit params to free device memory` → `W OOM: params do not fit free device memory`
+- `failed to fit params to free device memory` → `W fit: params exceed free device memory`
 
 Lines `model has unused tensor … -- ignoring` collapse into
 `... N unused tensors ignored`.

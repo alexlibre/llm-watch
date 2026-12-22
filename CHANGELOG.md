@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.0a4
+- Launch marks VRAM overflow only when the estimate exceeds usable GPU
+  memory. A remaining headroom below 256 MiB is shown as a yellow tight fit.
+- The live `llama-server` VRAM is listed next to the estimate.
+- `failed to fit params to free device memory` stays a fit warning. It is
+  no longer rewritten as OOM when the load can still succeed.
+
 ## v0.1.0a3
 - CUDA OOM is named in the log, Launch status, and session bar. Crash lines
   are compacted to short `OOM:` text and wrap to the pane width.
