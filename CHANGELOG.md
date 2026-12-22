@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.0a2
+- Header shows a detailed bottleneck (`idle`, `PCIe-upload`, `CPU-experts`,
+  `GPU-bound`, `mixed`) with the deciding GPU, CPU, and PCIe numbers, shortened
+  so the line still fits.
+- Dialogs: model field opens a picker with full GGUF names; value prompts
+  scroll horizontally, replace the current value on first keystroke, and
+  restore the TUI after close. Help overlay lists the current keys.
+- Hotkey legend is spelled out in the footer and repeated on the log pane
+  and the Launch pane.
+- Log: scrolling up leaves follow; returning to the bottom resumes follow.
+  The log pane is slightly wider.
+- Charts advance every tick. A missing sample is recorded as `0` instead of
+  freezing the series.
+- Launch tab estimates VRAM and RAM from the current parameters and GGUF
+  tensor sizes. The summary marks VRAM overflow in red.
+
 ## v0.1.0a1 (first alpha)
 - Monitor tab: bar charts (util / decode tg / prefill / power / SSD read),
   compact realtime log (pause/scroll/filter), totals + factoid grid,

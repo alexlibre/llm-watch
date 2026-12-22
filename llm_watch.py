@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""llm-watch v16: monitor = 3 charts top + (power + ssd + narrow sparse factoids) bottom + narrow log; gapped bars; normal IN/OUT; 1s phased no-erase. stdlib only."""
-import os, sys, json, time, re, shlex, signal, subprocess, statistics, argparse, curses, urllib.request
+"""llm-watch: htop-like llama.cpp monitor and launch control. stdlib only."""
+import os, sys, json, time, re, shlex, signal, subprocess, statistics, argparse, curses, urllib.request, struct
 from pathlib import Path
 from collections import deque
 
-__version__ = "0.1.0a1"
+__version__ = "0.1.0a2"
 
 LLAMA = Path(os.environ.get("LLAMA_DIR", Path.home() / "llama.cpp"))
 LOG_DIR = LLAMA / "logs"; OUT = LLAMA / "watch"; OUT.mkdir(exist_ok=True)
 MODELS_DIR = LLAMA / "models"; SERVER_BIN = LLAMA / "build/bin/llama-server"
 EVENTS = OUT / "events.jsonl"; STATE = OUT / "state.json"; PRESETS = OUT / "presets.json"
-MAXH = 240; LOGW = 52; PARAMW = 60; TICK = 1.0; POLL = 1.0; RENDER_OFFSET = 0.5
+MAXH = 240; LOGW = 60; PARAMW = 64; TICK = 1.0; POLL = 1.0; RENDER_OFFSET = 0.5
+KV_BPE = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
+_GGUF_CACHE = {}
 RAMP8 = "▁▂▃▄▅▆▇█"; CLK = os.sysconf("SC_CLK_TCK")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[P^_X][^\x1b]*\x1b\\|\x1b[()][0-9A-B]|\x1b.")
 strip = lambda s: re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", ANSI.sub("", s))
@@ -32,7 +34,7 @@ RE = {
 
 def compact(raw):
     s = re.sub(r"^\d+\.\d+\.\d+\.\d+\s+", "", raw)
-    s = re.sub(r"slot \w+:\s*id\s+\d+\s*\|\s*task\s+(-?\d+)\s*\|", r"[\1]", s)
+    s = re.sub(r"slot\s+\S+\s*:\s*id\s+\d+\s*\|\s*task\s+(-?\d+)\s*\|", r"[\1]", s)
     s = re.sub(r"prompt processing, n_tokens =\s*(\d+), progress = ([\d.]+), t =\s*([\d.]+) s /\s*([\d.]+) tokens per second",
                lambda m: f"pre {m.group(1)} {float(m.group(2))*100:.0f}% {m.group(3)}s {m.group(4)}t/s", s)
     s = re.sub(r"n_gen =\s*(\d+), tg =\s*([\d.]+) t/s, tg_3s =\s*([\d.]+) t/s",
@@ -253,7 +255,7 @@ def daemon(poll=POLL):
             for k, v in (("tg", tg_v), ("prefill", pre_v),
                          ("watt", g.get("watt")), ("util", g.get("util")), ("temp", g.get("temp")), ("vram", g.get("vram_used")),
                          ("cpu", pr.get("cpu")), ("ssd_r", pr.get("ssd_r")), ("tx", bus.get("tx"))):
-                if v is not None: rings[k].append(v); rings[k][:] = rings[k][-MAXH:]
+                rings[k].append(0 if v is None else v); rings[k][:] = rings[k][-MAXH:]
             alerts = []
             if g.get("temp", 0) >= 80: alerts.append("gpu_hot")
             if g.get("reasons", "0x0") not in ("0x0", "0x0000000000000000", "0x400", "0x0000000000000400"): alerts.append("throttle:" + g["reasons"])
@@ -278,18 +280,15 @@ def daemon(poll=POLL):
                 if m: srv["processing"] = int(m.group(1))
             ctx = cur.get("ctx") or cur.get("run", {}).get("ctx") or 0
             used = cur.get("ctx_used", 0)
-            cpu = pr.get("cpu", 0); util = g.get("util", 0); tx = bus.get("tx", 0)
-            if util < 5 and cpu < 5: bn = "idle"
-            elif tx > 400: bn = "PCIe-upload"
-            elif cpu > 80 and util < 60: bn = "CPU-experts"
-            elif util > 80: bn = "GPU"
-            else: bn = "mixed"
+            cpu = pr.get("cpu", 0) or 0; util = g.get("util", 0) or 0; tx = bus.get("tx", 0) or 0
+            bn, bn_detail = bottleneck_of(util, cpu, tx)
             in_add = cur.get("ctx_base", 0) if phase == "prefill" and not prev_tok.get("pt") else 0
             gen_add = cur.get("gen_cur", 0) if phase == "decode" and not prev_tok.get("pd") else 0
             llm = {"ctx": ctx, "used": used, "fill": round(used / ctx * 100, 1) if ctx else 0,
                    "hit": hit, "graphs": cur.get("graphs"), "reallocs": cur.get("reallocs"),
                    "cold": stats["cold_n"], "warm": stats["warm_n"], "gen": int(prev_tok.get("pd") or stats["gen_tokens"]) + gen_add,
-                   "in": int(prev_tok.get("pt") or stats["in_tokens"]) + in_add, "bottleneck": bn, "decode": stats["decode"],
+                   "in": int(prev_tok.get("pt") or stats["in_tokens"]) + in_add, "bottleneck": bn,
+                   "bottleneck_detail": bn_detail, "decode": stats["decode"],
                    "prefill_cold": stats["prefill_cold"], "prefill_warm": stats["prefill_warm"]}
             state = {"ts": now, "run": cur.get("run", {}), "gpu": g,
                      "live": {"task": live.get("task"), "tg": tg_v, "tg_3s": live.get("tg_3s") if phase == "decode" else 0},
@@ -324,6 +323,41 @@ def fstats(d):
 def mean_of(d):
     return d["sum"] / d["n"] if d and d["n"] else 0.0
 
+def bottleneck_of(util, cpu, tx):
+    util = util or 0; cpu = cpu or 0; tx = tx or 0
+    if util < 5 and cpu < 5:
+        return "idle", f"idle: GPU {util:.0f}% CPU {cpu:.0f}%"
+    if tx > 400:
+        return "PCIe-upload", f"PCIe-upload: tx {tx:.0f} MB/s"
+    if cpu > 80 and util < 60:
+        return "CPU-experts", f"CPU-experts: CPU {cpu:.0f}% GPU {util:.0f}%"
+    if util > 80:
+        return "GPU", f"GPU-bound: util {util:.0f}%"
+    return "mixed", f"mixed: GPU {util:.0f}% CPU {cpu:.0f}% tx {tx:.0f} MB/s"
+
+def header_live_line(g, live, hr, llm, width):
+    hit = f"{hr * 100:.0f}%" if hr is not None else "-"
+    tg = live.get("tg", "-"); tg3 = live.get("tg_3s", "-")
+    core = (f"VRAM {g.get('vram_used', '-')}/{g.get('vram_total', '-')}MiB | "
+            f"tg {tg} t/s (3s {tg3}) | power {g.get('watt', '-')}W | "
+            f"temp {g.get('temp', '-')}C | util {g.get('util', '-')}% | hit {hit}")
+    detail = llm.get("bottleneck_detail") or llm.get("bottleneck") or "-"
+    tag = llm.get("bottleneck") or "-"
+    room = max(0, width - 4)
+    candidates = [
+        f"{core} | {detail}",
+        (f"VRAM {g.get('vram_used', '-')}/{g.get('vram_total', '-')} | "
+         f"tg {tg} | {g.get('watt', '-')}W {g.get('temp', '-')}C "
+         f"u{g.get('util', '-')}% hit {hit} | {detail}"),
+        (f"VRAM {g.get('vram_used', '-')}/{g.get('vram_total', '-')} "
+         f"tg {tg} u{g.get('util', '-')}% | {detail}"),
+        f"{core} | {tag}",
+        detail,
+    ]
+    for c in candidates:
+        if len(c) <= room: return c
+    return candidates[2][:room]
+
 def fmt(n):
     return f"{int(n):,}".replace(",", " ")
 
@@ -352,6 +386,220 @@ class LogReader:
         self.buf += data
         parts = self.buf.split(b"\n"); self.buf = parts.pop()
         return [c for l in parts if l for c in self._fmt(strip(l.decode("utf-8", "replace")))]
+
+def _gguf_str(f):
+    n = struct.unpack("<Q", f.read(8))[0]
+    return f.read(n).decode("utf-8", "replace")
+
+def _gguf_skip(f, t):
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    if t in sizes: f.read(sizes[t]); return
+    if t == 8:
+        n = struct.unpack("<Q", f.read(8))[0]; f.read(n); return
+    if t == 9:
+        at = struct.unpack("<I", f.read(4))[0]
+        n = struct.unpack("<Q", f.read(8))[0]
+        for _ in range(n): _gguf_skip(f, at)
+        return
+    raise ValueError(f"gguf type {t}")
+
+def _gguf_val(f, t):
+    if t == 0: return struct.unpack("<B", f.read(1))[0]
+    if t == 1: return struct.unpack("<b", f.read(1))[0]
+    if t == 2: return struct.unpack("<H", f.read(2))[0]
+    if t == 3: return struct.unpack("<h", f.read(2))[0]
+    if t == 4: return struct.unpack("<I", f.read(4))[0]
+    if t == 5: return struct.unpack("<i", f.read(4))[0]
+    if t == 6: return struct.unpack("<f", f.read(4))[0]
+    if t == 7: return bool(struct.unpack("<B", f.read(1))[0])
+    if t == 8:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return f.read(n).decode("utf-8", "replace")
+    if t == 9:
+        at = struct.unpack("<I", f.read(4))[0]
+        n = struct.unpack("<Q", f.read(8))[0]
+        if n <= 64 and at != 8:
+            return [_gguf_val(f, at) for _ in range(n)]
+        for _ in range(n): _gguf_skip(f, at)
+        return None
+    if t == 10: return struct.unpack("<Q", f.read(8))[0]
+    if t == 11: return struct.unpack("<q", f.read(8))[0]
+    if t == 12: return struct.unpack("<d", f.read(8))[0]
+    raise ValueError(f"gguf type {t}")
+
+def gguf_shards(path):
+    path = Path(path)
+    m = re.search(r"^(.*)-(\d+)-of-(\d+)\.gguf$", path.name, re.I)
+    if not m: return [path] if path.exists() else []
+    stem, width, n = m.group(1), len(m.group(2)), int(m.group(3))
+    out = []
+    for i in range(1, n + 1):
+        p = path.with_name(f"{stem}-{i:0{width}d}-of-{n:0{width}d}.gguf")
+        if p.exists(): out.append(p)
+    return out or ([path] if path.exists() else [])
+
+def _parse_gguf_file(path):
+    with path.open("rb") as f:
+        if f.read(4) != b"GGUF": raise ValueError("not gguf")
+        struct.unpack("<I", f.read(4))
+        nt, nk = struct.unpack("<QQ", f.read(16))
+        kv = {}
+        for _ in range(nk):
+            k = _gguf_str(f); t = struct.unpack("<I", f.read(4))[0]
+            kv[k] = _gguf_val(f, t)
+        tensors = []
+        for _ in range(nt):
+            name = _gguf_str(f)
+            nd = struct.unpack("<I", f.read(4))[0]
+            f.read(8 * nd)
+            f.read(4)
+            off = struct.unpack("<Q", f.read(8))[0]
+            tensors.append((name, off))
+        align = int(kv.get("general.alignment") or 32)
+        pos = f.tell(); data_start = (pos + align - 1) // align * align
+    fs = path.stat().st_size
+    order = sorted(tensors, key=lambda x: x[1])
+    sized = []
+    for i, (name, off) in enumerate(order):
+        end = order[i + 1][1] if i + 1 < len(order) else max(0, fs - data_start)
+        sized.append((name, max(0, end - off)))
+    return kv, sized
+
+def inspect_model(path):
+    path = Path(path)
+    shards = gguf_shards(path)
+    if not shards: return None
+    key = tuple((str(p), p.stat().st_mtime, p.stat().st_size) for p in shards)
+    hit = _GGUF_CACHE.get(str(path))
+    if hit and hit[0] == key: return hit[1]
+    kv, tensors = {}, []
+    try:
+        for i, sh in enumerate(shards):
+            k, ts = _parse_gguf_file(sh)
+            if i == 0: kv = k
+            tensors.extend(ts)
+    except Exception:
+        return None
+    arch = kv.get("general.architecture") or ""
+    def ak(name, default=0):
+        return kv.get(f"{arch}.{name}", kv.get(name, default))
+    info = {
+        "arch": arch, "kv": kv, "tensors": tensors,
+        "n_layer": int(ak("block_count", 0) or 0),
+        "n_embd": int(ak("embedding_length", 0) or 0),
+        "n_head": int(ak("attention.head_count", 0) or 0),
+        "n_head_kv": int(ak("attention.head_count_kv", ak("attention.head_count", 0)) or 0),
+        "key_len": int(ak("attention.key_length", 0) or 0),
+        "val_len": int(ak("attention.value_length", 0) or 0),
+        "idx_heads": int(ak("attention.indexer.head_count", 0) or 0),
+        "idx_key": int(ak("attention.indexer.key_length", 0) or 0),
+        "bytes": sum(sz for _, sz in tensors) or sum(p.stat().st_size for p in shards),
+    }
+    if not info["key_len"] and info["n_embd"] and info["n_head"]:
+        info["key_len"] = info["val_len"] = info["n_embd"] // max(1, info["n_head"])
+    kv_layers, recr_layers = set(), set()
+    for name, _ in tensors:
+        m = re.match(r"blk\.(\d+)\.(.+)", name)
+        if not m: continue
+        il, rest = int(m.group(1)), m.group(2)
+        if rest.startswith("attn_k"): kv_layers.add(il)
+        if rest.startswith("ssm_"): recr_layers.add(il)
+    info["n_kv_layers"] = len(kv_layers) or info["n_layer"]
+    info["n_recr_layers"] = len(recr_layers)
+    _GGUF_CACHE[str(path)] = (key, info)
+    return info
+
+def _layer_of(name):
+    m = re.match(r"blk\.(\d+)\.", name)
+    return int(m.group(1)) if m else None
+
+def _is_routed_expert(name):
+    return bool(re.search(r"ffn_(gate|up|down)_exps(?:\.|_)", name))
+
+def estimate_launch(p, gpu=None, sysinfo=None):
+    gpu = gpu or {}; sysinfo = sysinfo or {}
+    info = inspect_model(p.get("model") or "")
+    n_layer = (info or {}).get("n_layer") or 0
+    ngl = int(p.get("ngl") or 0)
+    gpu_exp = int(p.get("gpu_expert_layers") or 0)
+    exps_cpu = bool(p.get("exps_cpu")); cmoe = bool(p.get("cmoe"))
+    weights_gpu = weights_cpu = expert_gpu = 0
+    if info:
+        for name, sz in info["tensors"]:
+            il = _layer_of(name)
+            on_gpu = True
+            if "per_layer_token_embd" in name or name.startswith("token_embd"):
+                on_gpu = False
+            elif il is not None:
+                on_gpu = ngl > 0 and il >= max(0, n_layer - ngl)
+            elif ngl <= 0:
+                on_gpu = False
+            if on_gpu and _is_routed_expert(name):
+                if il is not None and il < gpu_exp: on_gpu = True
+                elif exps_cpu or cmoe: on_gpu = False
+            if on_gpu:
+                weights_gpu += sz
+                if _is_routed_expert(name): expert_gpu += sz
+            else:
+                weights_cpu += sz
+    else:
+        try: total = Path(p["model"]).stat().st_size
+        except Exception: total = 0
+        weights_gpu = int(total * min(1.0, ngl / max(1, n_layer or 99)) * 0.15)
+        weights_cpu = max(0, total - weights_gpu)
+    bpe_k = KV_BPE.get(p.get("kv_k"), 2.0); bpe_v = KV_BPE.get(p.get("kv_v"), 2.0)
+    n_kv_layers = (info or {}).get("n_kv_layers") or n_layer or 1
+    n_head_kv = (info or {}).get("n_head_kv") or 8
+    key_len = (info or {}).get("key_len") or 128
+    val_len = (info or {}).get("val_len") or key_len
+    ctx = int(p.get("ctx") or 0); parallel = max(1, int(p.get("parallel") or 1))
+    kv_bytes = n_kv_layers * ctx * parallel * n_head_kv * (key_len * bpe_k + val_len * bpe_v)
+    idx_bytes = 0
+    if info and info.get("idx_heads") and info.get("idx_key"):
+        idx_bytes = n_kv_layers * ctx * parallel * info["idx_heads"] * info["idx_key"] * bpe_k
+    recr = (info or {}).get("n_recr_layers") or 0
+    n_embd = (info or {}).get("n_embd") or 4096
+    ssm_bytes = recr * parallel * n_embd * 128 * 4
+    cache_bytes = int(p.get("cache_mib") or 0) * 1024 * 1024 if cmoe else 0
+    ubatch = int(p.get("ubatch") or 512)
+    compute = int((128 + ubatch * n_embd * 32 / 1024 / 1024) * 1024 * 1024)
+    overhead = 384 * 1024 * 1024
+    vram = weights_gpu + kv_bytes + idx_bytes + ssm_bytes + cache_bytes + compute + overhead
+    ram = weights_cpu + (0 if p.get("load_mode") == "mmap" else weights_cpu)
+    def mib(b): return int(round(b / 1024 / 1024))
+    total = gpu.get("vram_total"); used = gpu.get("vram_used")
+    rows = [
+        ("GPU weights", mib(weights_gpu), False),
+        ("GPU experts", mib(expert_gpu), False),
+        ("KV cache", mib(kv_bytes), False),
+        ("idx / SSM", mib(idx_bytes + ssm_bytes), False),
+        ("MoE cache", mib(cache_bytes), False),
+        ("compute+CUDA", mib(compute + overhead), False),
+        ("VRAM estimate", mib(vram), False),
+        ("GPU capacity", total if total is not None else "-", False),
+        ("GPU used now", used if used is not None else "-", False),
+    ]
+    over = False
+    if isinstance(total, (int, float)):
+        head = int(total) - mib(vram)
+        over = head < 0
+        rows.append(("VRAM headroom", head, over))
+        rows[6] = ("VRAM estimate", mib(vram), over)
+    ram_mib = mib(weights_cpu)
+    avail = sysinfo.get("avail")
+    mmap = p.get("load_mode") == "mmap"
+    rows.append(("RAM mapped" if mmap else "RAM weights", ram_mib, False))
+    if avail is not None:
+        ram_over = (not mmap) and ram_mib > int(avail)
+        rows.append(("RAM available", int(avail), False))
+        if mmap:
+            rows.append(("RAM note", "mmap", False))
+        else:
+            rows.append(("RAM headroom", int(avail) - ram_mib, ram_over))
+    note = (f"ctx {ctx} x parallel {parallel} x {p.get('kv_k')}/{p.get('kv_v')} x {n_kv_layers} KV layers"
+            f" | ngl {ngl} gpuExp {gpu_exp} cmoe {cmoe}")
+    return {"rows": rows, "over": over, "note": note, "parsed": bool(info),
+            "vram_mib": mib(vram), "arch": (info or {}).get("arch") or "?"}
 
 FIELDS = [
  ("model", "model", "model"), ("alias", "alias", "str"),
@@ -433,21 +681,135 @@ def launch_server(p):
     proc = subprocess.Popen(argv, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True, cwd=str(LLAMA))
     return proc.pid, argv
 
-def prompt(stdscr, title, initial=""):
+def _dlg_begin(stdscr):
     curses.curs_set(1); stdscr.nodelay(False)
-    h, w = stdscr.getmaxyx(); bw = min(64, w - 4)
-    win = curses.newwin(3, bw, max(0, (h - 3) // 2), max(0, (w - bw) // 2)); win.box()
-    win.addstr(0, 2, title[:bw - 4]); win.addstr(1, 1, initial[:bw - 3]); win.refresh()
-    buf = initial
+
+def _dlg_end(stdscr):
+    curses.curs_set(0); stdscr.nodelay(True)
+
+def prompt(stdscr, title, initial="", maxlen=512):
+    _dlg_begin(stdscr)
+    h, w = stdscr.getmaxyx()
+    bw = min(w - 4, max(48, min(w - 4, max(len(title) + 10, min(len(initial) + 6, w - 4)))))
+    bh = 4
+    win = curses.newwin(bh, bw, max(0, (h - bh) // 2), max(0, (w - bw) // 2))
+    win.keypad(True); win.box()
+    hint = " Enter ok   Esc cancel   arrows move "
+    try: win.addstr(0, 2, f" {title} "[:bw - 4], curses.A_BOLD)
+    except curses.error: pass
+    try: win.addstr(bh - 1, 2, hint[:bw - 4], curses.A_DIM)
+    except curses.error: pass
+    buf = initial or ""; cur = len(buf); scroll = 0; inner = max(1, bw - 3)
+    pristine = True
+    def draw():
+        nonlocal scroll
+        if cur < scroll: scroll = cur
+        if cur > scroll + inner - 1: scroll = cur - inner + 1
+        vis = buf[scroll:scroll + inner]
+        attr = curses.A_REVERSE if pristine and buf else curses.A_NORMAL
+        try:
+            win.addstr(1, 1, vis.ljust(inner)[:inner], attr)
+            win.move(1, 1 + max(0, cur - scroll))
+        except curses.error: pass
+        win.refresh()
+    draw()
     while True:
         ch = win.getch()
-        if ch in (10, 13): break
-        if ch == 27: buf = None; break
-        if ch in (curses.KEY_BACKSPACE, 127, 8): buf = buf[:-1]
-        elif 32 <= ch < 127 and len(buf) < bw - 4: buf += chr(ch)
-        win.addstr(1, 1, " " * (bw - 3)); win.addstr(1, 1, buf[:bw - 3]); win.refresh()
-    del win; curses.curs_set(0); stdscr.nodelay(True)
+        if ch in (10, 13, curses.KEY_ENTER): break
+        if ch in (27,): buf = None; break
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            if pristine: buf = ""; cur = 0; pristine = False
+            elif cur > 0: buf = buf[:cur - 1] + buf[cur:]; cur -= 1
+        elif ch == curses.KEY_DC:
+            pristine = False
+            if cur < len(buf): buf = buf[:cur] + buf[cur + 1:]
+        elif ch == curses.KEY_LEFT: pristine = False; cur = max(0, cur - 1)
+        elif ch == curses.KEY_RIGHT: pristine = False; cur = min(len(buf), cur + 1)
+        elif ch in (curses.KEY_HOME, 1): pristine = False; cur = 0
+        elif ch in (curses.KEY_END, 5): pristine = False; cur = len(buf)
+        elif ch == curses.KEY_RESIZE: pass
+        elif 32 <= ch < 127:
+            if pristine: buf = ""; cur = 0; pristine = False
+            if len(buf) < maxlen:
+                buf = buf[:cur] + chr(ch) + buf[cur:]; cur += 1
+        draw()
+    del win; _dlg_end(stdscr)
     return buf
+
+def pick_model(stdscr, current):
+    models = discover_models()
+    labels = []
+    for m in models:
+        parent = m.parent.name
+        labels.append(f"{m.name}   [{parent}]")
+    if not labels:
+        return prompt(stdscr, "model path:", current)
+    try: idx = next(i for i, m in enumerate(models) if str(m) == str(current) or m.name == Path(current).name)
+    except StopIteration: idx = 0
+    _dlg_begin(stdscr); curses.curs_set(0)
+    h, w = stdscr.getmaxyx()
+    bw = min(w - 4, max(56, max(len(s) for s in labels) + 6))
+    vis = min(len(labels), max(3, h - 6)); bh = vis + 4
+    win = curses.newwin(bh, bw, max(0, (h - bh) // 2), max(0, (w - bw) // 2))
+    win.keypad(True)
+    scroll = 0
+    chosen = None
+    while True:
+        if idx < scroll: scroll = idx
+        if idx >= scroll + vis: scroll = idx - vis + 1
+        win.erase(); win.box()
+        try:
+            win.addstr(0, 2, " model  Enter select  e path  Esc cancel "[:bw - 4], curses.A_BOLD)
+            win.addstr(bh - 1, 2, f" {idx + 1}/{len(labels)} "[:bw - 4], curses.A_DIM)
+        except curses.error: pass
+        for i in range(vis):
+            li = scroll + i
+            if li >= len(labels): break
+            mark = ">" if li == idx else " "
+            attr = curses.A_REVERSE if li == idx else curses.A_NORMAL
+            try: win.addstr(1 + i, 1, f"{mark} {labels[li]}"[:bw - 2].ljust(bw - 2), attr)
+            except curses.error: pass
+        win.refresh()
+        ch = win.getch()
+        if ch in (27,): break
+        if ch in (10, 13, curses.KEY_ENTER):
+            chosen = str(models[idx]); break
+        if ch in (curses.KEY_UP, ord("k")): idx = (idx - 1) % len(models)
+        elif ch in (curses.KEY_DOWN, ord("j")): idx = (idx + 1) % len(models)
+        elif ch in (ord("e"), ord("/")):
+            del win; _dlg_end(stdscr)
+            typed = prompt(stdscr, "model path:", str(models[idx]))
+            return typed if typed else None
+        elif ch == curses.KEY_RESIZE: pass
+    del win; _dlg_end(stdscr)
+    return chosen
+
+def show_help(stdscr, h, w):
+    lines = [
+        "Tab or 1/2: Monitor <-> Launch     ? help     q quit",
+        "Monitor charts: GPU util / decode tg / prefill / power / SSD",
+        "Log: a follow   p pause   j/k/arrows/wheel scroll   PgUp/PgDn",
+        "     g oldest   G newest (follow)   f filter   F clear filter",
+        "     scroll up leaves follow; scroll back to the bottom resumes follow",
+        "Launch: j/k or arrows move   Left/Right or -/+ edit   Enter dialog",
+        "        L launch/restart   S stop   R reset   E export .sh",
+        "        W save preset   O next preset   model Enter opens picker",
+        "Any key closes this help",
+    ]
+    hw = min(78, w - 4); hh = min(h - 2, len(lines) + 2)
+    win = curses.newwin(hh, hw, max(0, (h - hh) // 2), max(0, (w - hw) // 2))
+    win.box()
+    try: win.addstr(0, 2, " help ", curses.A_BOLD)
+    except curses.error: pass
+    for i, l in enumerate(lines[:hh - 2]):
+        try: win.addstr(1 + i, 2, l[:hw - 4])
+        except curses.error: pass
+    win.refresh(); del win
+
+def legend_for(view):
+    if view == "monitor":
+        return " Tab/2 Launch  ? help  q quit | a follow  p pause  j/k scroll  g/G  f/F filter "
+    return " Tab/1 Monitor  ? help  q quit | j/k move  -/+ edit  Enter  L/S/R  E export  W/O preset "
 
 def level_color(line):
     parts = line.split()
@@ -534,11 +896,14 @@ def tui(stdscr):
     ramp = make_power_ramp() if curses.has_colors() and curses.COLORS >= 256 else None
     t0 = time.time()
     view = "monitor"; reader = LogReader(); lines = deque(maxlen=4000)
-    paused = False; snapshot = []; scroll = 0; filt = ""
+    paused = False; follow = True; snapshot = []; scroll = 0; filt = ""
     params = default_params(fingerprint(server_pid()))
     sel = 0; lscroll = 0; status = "ready"; presets_i = -1; help_on = False
     wins = {}; last_size = None; dirty_log = True; dirty_launch = True; last_view = None
-    next_render = float(int(time.time()) + 1) + RENDER_OFFSET; sig = {}; last_sess = ""
+    next_render = float(int(time.time()) + 1) + RENDER_OFFSET; last_sess = ""; overlay_dirty = False
+    def invalidate():
+        nonlocal last_size, dirty_log, dirty_launch, last_sess, overlay_dirty
+        last_size = None; dirty_log = True; dirty_launch = True; last_sess = ""; overlay_dirty = True
     def build_wins(h, w):
         top = 4; sess_y = h - 3; H = sess_y - top
         lw = max(40, w - LOGW - 1) if view == "monitor" else PARAMW
@@ -546,9 +911,6 @@ def tui(stdscr):
         return {"head": curses.newwin(3, w, 0, 0), "left": curses.newwin(H, lw, top, 0),
                 "right": curses.newwin(H, rw, top, lx), "sess": curses.newwin(3, w, sess_y, 0),
                 "foot": curses.newwin(1, w, h - 1, 0)}
-    def chart_sig(series, ww):
-        return (len(series), round(series[-1], 2) if series else None,
-                round(min(series), 1) if series else None, round(max(series), 1) if series else None, ww)
     while True:
         h, w = stdscr.getmaxyx()
         lines.extend(reader.poll())
@@ -556,7 +918,10 @@ def tui(stdscr):
         run = st.get("run", {}); pid = st.get("server_pid"); g = st.get("gpu", {})
         live = st.get("live", {}); hist = st.get("hist", {}); stats = st.get("stats", {})
         hr = st.get("cache_hit_rate"); pr = st.get("proc", {}); sy = st.get("sys", {})
-        bus = st.get("bus", {}); srv = st.get("srv", {}); llm = st.get("llm", {})
+        bus = st.get("bus", {}); srv = st.get("srv", {}); llm = dict(st.get("llm", {}))
+        if not llm.get("bottleneck_detail"):
+            _, llm["bottleneck_detail"] = bottleneck_of(g.get("util"), pr.get("cpu"), bus.get("tx"))
+            llm.setdefault("bottleneck", llm["bottleneck_detail"].split(":")[0])
         if (h, w) != last_size or view != last_view:
             last_size = (h, w); last_view = view
             for win in wins.values():
@@ -569,7 +934,7 @@ def tui(stdscr):
                 time.sleep(0.3); continue
             wins = build_wins(h, w)
             dirty_log = True; dirty_launch = True
-            next_render = float(int(time.time()) + 1) + RENDER_OFFSET; sig = {}; last_sess = ""
+            next_render = float(int(time.time()) + 1) + RENDER_OFFSET; last_sess = ""
         if h < 24 or w < 100:
             if stdscr.getch() in (ord("q"), ord("Q")): break
             time.sleep(0.3); continue
@@ -579,9 +944,7 @@ def tui(stdscr):
         if tick:
             wput(wh, 0, 0, f" llm-watch v{__version__} {time.strftime('%H:%M:%S')}  [1/Tab]monitor [2]launch ?help q quit  tick={TICK:.0f}s off={RENDER_OFFSET}s".ljust(w - 1), curses.A_BOLD | curses.color_pair(4))
             wbox(wh, 1, 0, 2, w, f"{run.get('alias','-')}  pid={pid or '-'}  cmoe={run.get('cmoe')} cache={run.get('cache_mib')} gpuExp={run.get('gpu_expert_layers')} kv={run.get('kv')} ub={run.get('ubatch')}", 4)
-            m = (f"VRAM {g.get('vram_used','-')}/{g.get('vram_total','-')}MiB | tg {live.get('tg','-')} t/s (3s {live.get('tg_3s','-')}) | "
-                 f"power {g.get('watt','-')}W | temp {g.get('temp','-')}C | util {g.get('util','-')}% | hit {(hr*100) if hr is not None else '-'}% | bottleneck {llm.get('bottleneck','-')}")
-            wput(wh, 2, 2, m.ljust(max(0, w - 4)))
+            wput(wh, 2, 2, header_live_line(g, live, hr, llm, w).ljust(max(0, w - 4)))
             wh.refresh()
         if view == "monitor":
             if tick:
@@ -592,22 +955,13 @@ def tui(stdscr):
                         ("tg", cw, cw, hist.get("tg", []), 1, f"decode tg {live.get('tg','-')}"),
                         ("pre", 2 * cw, Wl - 2 * cw, hist.get("prefill", []), 4, "prefill live")]
                 for key, xx, ww, series, col, title in tops:
-                    s2 = chart_sig(series, ww)
-                    if sig.get(key) != s2:
-                        sig[key] = s2
-                        wbox(wl, 0, xx, top_h, ww, title, col)
-                        wbars(wl, 0, xx, top_h, ww, series, col)
+                    wbox(wl, 0, xx, top_h, ww, title, col)
+                    wbars(wl, 0, xx, top_h, ww, series, col)
                 bw = Wl // 3
-                s2 = chart_sig(hist.get("watt", []), bw)
-                if sig.get("watt") != s2:
-                    sig["watt"] = s2
-                    wbox(wl, top_h, 0, bot_h, bw, f"Power {g.get('watt','-')}W", 2)
-                    wbars(wl, top_h, 0, bot_h, bw, hist.get("watt", []), 2, ramp)
-                s2 = chart_sig(hist.get("ssd_r", []), bw)
-                if sig.get("ssd") != s2:
-                    sig["ssd"] = s2
-                    wbox(wl, top_h, bw, bot_h, bw, f"SSD read {pr.get('ssd_r','-')} MB/s", 2)
-                    wbars(wl, top_h, bw, bot_h, bw, hist.get("ssd_r", []), 2)
+                wbox(wl, top_h, 0, bot_h, bw, f"Power {g.get('watt','-')}W", 2)
+                wbars(wl, top_h, 0, bot_h, bw, hist.get("watt", []), 2, ramp)
+                wbox(wl, top_h, bw, bot_h, bw, f"SSD read {pr.get('ssd_r','-')} MB/s", 2)
+                wbars(wl, top_h, bw, bot_h, bw, hist.get("ssd_r", []), 2)
                 fx = 2 * bw; fw = Wl - fx
                 wbox(wl, top_h, fx, bot_h, fw, "TOTALS / FACTOIDS", 5)
                 wclear(wl, top_h + 1, fx + 1, bot_h - 2, fw - 2)
@@ -634,13 +988,15 @@ def tui(stdscr):
             if tick or dirty_log:
                 dirty_log = False
                 Hr, Wr = wr.getmaxyx()
-                src = snapshot if paused else list(lines)
+                src = snapshot if (paused or not follow) else list(lines)
                 shown = [l for l in src if (not filt or filt in l)]
                 inner = Hr - 2
                 maxscroll = max(0, len(shown) - inner)
                 scroll = min(scroll, maxscroll)
-                mode = "PAUSED" if paused else ("FOLLOW" if scroll == 0 else "SCROLL")
-                wbox(wr, 0, 0, Hr, Wr, f"log {Path(st.get('log') or '?').name} n={len(shown)} {mode}", 4, bottom="a p j/k g/G f F")
+                if follow and not paused: scroll = 0
+                mode = "PAUSED" if paused else ("FOLLOW" if follow else "SCROLL")
+                wbox(wr, 0, 0, Hr, Wr, f"log {Path(st.get('log') or '?').name} n={len(shown)} {mode}", 4,
+                     bottom="a follow  p pause  j/k scroll  g/G  f/F")
                 end = len(shown) - scroll; start = max(0, end - inner)
                 for i in range(inner):
                     li = start + i
@@ -651,7 +1007,7 @@ def tui(stdscr):
             if tick or dirty_launch:
                 dirty_launch = False
                 Hl, Wl = wl.getmaxyx(); Hr, Wr = wr.getmaxyx()
-                wbox(wl, 0, 0, Hl, Wl, "PARAMS", 5, bottom="up/dn l/r ent spc")
+                wbox(wl, 0, 0, Hl, Wl, "PARAMS", 5, bottom="j/k move  -/+ edit  Enter dialog")
                 vis = Hl - 3
                 if sel < lscroll: lscroll = sel
                 if sel >= lscroll + vis: lscroll = sel - vis + 1
@@ -661,55 +1017,71 @@ def tui(stdscr):
                         key, label, kind = FIELDS[fi][0], FIELDS[fi][1], FIELDS[fi][2]
                         val = params[key]
                         if kind == "model": val = Path(val).name
-                        wput(wl, 1 + i, 1, f"{'>' if fi == sel else ' '}{label:<16}{str(val):<14}".ljust(Wl - 2), curses.A_REVERSE if fi == sel else curses.A_NORMAL)
+                        room = max(8, Wl - 20)
+                        shown_val = str(val)
+                        if len(shown_val) > room: shown_val = shown_val[:room - 1] + "…"
+                        wput(wl, 1 + i, 1, f"{'>' if fi == sel else ' '}{label:<16}{shown_val}".ljust(Wl - 2), curses.A_REVERSE if fi == sel else curses.A_NORMAL)
                     else:
                         wput(wl, 1 + i, 1, " " * (Wl - 2))
-                wbox(wr, 0, 0, Hr, Wr, "COMMAND / STATUS / LIVE", 5)
+                wbox(wr, 0, 0, Hr, Wr, "COMMAND / STATUS / LIVE / MEMORY", 5)
                 cmd = shlex.join(build_argv(params)); yy = 1
-                chunks = [cmd[i:i + Wr - 3] for i in range(0, len(cmd), Wr - 3)][:6]
-                for ci in range(6):
+                cmd_n = 3 if Hr < 30 else 5
+                chunks = [cmd[i:i + Wr - 3] for i in range(0, len(cmd), max(1, Wr - 3))][:cmd_n]
+                for ci in range(cmd_n):
                     wput(wr, yy, 1, (chunks[ci] if ci < len(chunks) else "").ljust(Wr - 3), curses.color_pair(6)); yy += 1
-                yy += 1
-                wput(wr, yy, 1, f"status: {status}   running pid: {pid or '-'}".ljust(Wr - 3), curses.color_pair(1)); yy += 2
-                wput(wr, yy, 1, f"decode tg {live.get('tg','-')} t/s   bottleneck {llm.get('bottleneck','-')}".ljust(Wr - 3), curses.A_BOLD | curses.color_pair(1)); yy += 1
-                s1 = chart_sig(hist.get("tg", []), Wr - 2)
-                if tick and sig.get("ltg") != s1:
-                    sig["ltg"] = s1; wbars(wr, yy, 1, 8, Wr - 2, hist.get("tg", []), 1)
-                yy += 8
+                wput(wr, yy, 1, f"status: {status}   running pid: {pid or '-'}".ljust(Wr - 3), curses.color_pair(1)); yy += 1
+                bn = llm.get("bottleneck_detail") or llm.get("bottleneck", "-")
+                wput(wr, yy, 1, f"decode tg {live.get('tg','-')} t/s   {bn}".ljust(Wr - 3), curses.A_BOLD | curses.color_pair(1)); yy += 1
+                chart_h = 5 if Hr < 30 else 7
+                if yy + chart_h < Hr - 10:
+                    wbars(wr, yy, 1, chart_h, Wr - 2, hist.get("tg", []), 1)
+                    yy += chart_h
                 wput(wr, yy, 1, f"IN {fmt(llm.get('in',0))}  OUT {fmt(llm.get('gen',0))}  ctx {llm.get('fill','-')}%  SSD r {pr.get('ssd_r','-')}  PCIe tx {bus.get('tx','-')}".ljust(Wr - 3), curses.color_pair(4)); yy += 1
-                wput(wr, yy, 1, f"CPU {pr.get('cpu','-')}%  RAM avail {sy.get('avail','-')}MiB  PSI io {sy.get('psi_io','-')}".ljust(Wr - 3), curses.color_pair(6)); yy += 2
-                for l in ["L=launch/restart  S=stop  R=reset", "E=export .sh  W=save preset  O=load preset"]:
+                wput(wr, yy, 1, f"CPU {pr.get('cpu','-')}%  RAM avail {sy.get('avail','-')}MiB  PSI io {sy.get('psi_io','-')}".ljust(Wr - 3), curses.color_pair(6)); yy += 1
+                est = estimate_launch(params, g, sy)
+                title = "MEMORY ESTIMATE" + ("" if est["parsed"] else " (approx)")
+                wput(wr, yy, 1, title.ljust(Wr - 3), curses.A_BOLD | curses.color_pair(5)); yy += 1
+                if yy < Hr - 1:
+                    wput(wr, yy, 1, est["note"][:Wr - 3].ljust(Wr - 3), curses.A_DIM); yy += 1
+                summary = [r for r in est["rows"] if r[0] in ("VRAM estimate", "GPU capacity", "GPU used now", "VRAM headroom", "RAM mapped", "RAM weights", "RAM available", "RAM headroom", "RAM note")]
+                detail = [r for r in est["rows"] if r not in summary]
+                def put_row(name, val, bad):
+                    nonlocal yy
+                    if yy >= Hr - 1: return
+                    attr = curses.color_pair(3) | curses.A_BOLD if bad else curses.A_NORMAL
+                    num = f"{val:>8}"
+                    wput(wr, yy, 1, f"{name:<16}{num}".ljust(Wr - 3), attr); yy += 1
+                for name, val, bad in summary:
+                    put_row(name, val, bad)
+                if est["over"] and yy < Hr - 1:
+                    wput(wr, yy, 1, "VRAM OVERFLOW: estimate exceeds GPU capacity".ljust(Wr - 3), curses.A_BOLD | curses.color_pair(3)); yy += 1
+                if yy < Hr - 2:
+                    wput(wr, yy, 1, f"{'item':<16}{'MiB':>8}".ljust(Wr - 3), curses.A_DIM); yy += 1
+                    for name, val, bad in detail:
+                        put_row(name, val, bad)
+                yy += 1
+                for l in ["L launch/restart   S stop   R reset   E export .sh",
+                          "W save preset   O next preset   Enter on model opens picker"]:
                     if yy < Hr - 1: wput(wr, yy, 1, l.ljust(Wr - 3), curses.color_pair(6)); yy += 1
+                while yy < Hr - 1:
+                    wput(wr, yy, 1, " " * (Wr - 3)); yy += 1
                 wl.refresh(); wr.refresh()
-        if tick:
+        if tick or overlay_dirty:
             dur = time.time() - t0
             sess = f"Session {int(dur//60)}:{int(dur%60):02d}   IN {fmt(stats.get('in_tokens',0))}  OUT {fmt(stats.get('gen_tokens',0))}   cold={stats.get('cold_n',0)} warm={stats.get('warm_n',0)}   decode {fstats(stats.get('decode',{}))}   alerts: {', '.join(st.get('alerts',[])) or 'none'}"
-            if sess != last_sess:
-                last_sess = sess
-                wbox(ws, 0, 0, 3, w, "session", 6)
-                wput(ws, 1, 2, sess.ljust(max(0, w - 4)),
-                     curses.color_pair(3) if [a for a in st.get("alerts", []) if a != "cache_reuse_disabled"] else curses.A_DIM)
-                ws.refresh()
-                wput(wf, 0, 0, f" view={view}   Tab=switch   q=quit".ljust(w - 1), curses.A_DIM); wf.refresh()
+            wbox(ws, 0, 0, 3, w, "session", 6)
+            wput(ws, 1, 2, sess.ljust(max(0, w - 4)),
+                 curses.color_pair(3) if [a for a in st.get("alerts", []) if a != "cache_reuse_disabled"] else curses.A_DIM)
+            ws.refresh()
+            wput(wf, 0, 0, legend_for(view)[:w - 1].ljust(w - 1), curses.A_DIM); wf.refresh()
+            last_sess = sess; overlay_dirty = False
         if help_on:
-            hw = min(78, w - 4); hh = 13
-            win = curses.newwin(hh, hw, max(0, (h - hh) // 2), max(0, (w - hw) // 2)); win.box()
-            win.addstr(0, 2, " help ", curses.A_BOLD)
-            for i, l in enumerate(["Tab or 1/2: monitor <-> launch",
-                                   "top: util / decode tg / prefill (3 charts)",
-                                   "bottom: Power + SSD read + narrow TOTALS/FACTOIDS",
-                                   "IN/OUT normal bold numbers; factoids 2-col, spaced",
-                                   "bars: 1col + 1col gap (no merging)",
-                                   "logs: a follow, p pause, j/k/wheel scroll, g/G ends, f filter, F clear",
-                                   "launch: L relaunch, S stop, R reset, E export, W/O presets",
-                                   "q quit, ? close help"]):
-                win.addstr(1 + i, 2, l[:hw - 4])
-            win.refresh(); del win
+            show_help(stdscr, h, w)
         ch = stdscr.getch()
         if ch == -1:
             time.sleep(0.05); continue
         if help_on:
-            help_on = False; continue
+            help_on = False; invalidate(); continue
         if ch in (ord("q"), ord("Q")): break
         if ch == ord("?"): help_on = True; continue
         if ch == ord("1"): view = "monitor"; continue
@@ -718,30 +1090,40 @@ def tui(stdscr):
         if view == "monitor":
             Hr, Wr = wins["right"].getmaxyx(); inner = Hr - 2
             def doscroll(delta):
-                nonlocal paused, snapshot, scroll, dirty_log
-                if not paused:
-                    paused = True; snapshot = list(lines)
-                shown = [l for l in snapshot if (not filt or filt in l)]
+                nonlocal paused, follow, snapshot, scroll, dirty_log
+                if follow and not paused:
+                    follow = False; snapshot = list(lines)
+                src = snapshot if (paused or not follow) else list(lines)
+                shown = [l for l in src if (not filt or filt in l)]
                 maxscroll = max(0, len(shown) - inner)
                 scroll = max(0, min(maxscroll, scroll + delta)); dirty_log = True
+                if scroll == 0 and not paused:
+                    follow = True; snapshot = []
             if ch == curses.KEY_MOUSE:
                 try:
                     _, mx, my, _, bs = curses.getmouse()
                     if bs & curses.BUTTON4_PRESSED: doscroll(3)
                     elif bs & curses.BUTTON5_PRESSED: doscroll(-3)
                 except Exception: pass
-            elif ch == ord("a"): paused = False; scroll = 0; dirty_log = True
+            elif ch == ord("a"):
+                paused = False; follow = True; snapshot = []; scroll = 0; dirty_log = True
             elif ch == ord("p"):
-                paused = not paused; scroll = 0; dirty_log = True
-                if paused: snapshot = list(lines)
+                paused = not paused; dirty_log = True
+                if paused:
+                    follow = False; snapshot = list(lines); scroll = 0
+                else:
+                    follow = True; snapshot = []; scroll = 0
             elif ch in (ord("j"), curses.KEY_DOWN): doscroll(1)
             elif ch in (ord("k"), curses.KEY_UP): doscroll(-1)
             elif ch == curses.KEY_NPAGE: doscroll(inner)
             elif ch == curses.KEY_PPAGE: doscroll(-inner)
             elif ch == ord("g"): doscroll(10 ** 9)
-            elif ch == ord("G"): scroll = 0; dirty_log = True
+            elif ch == ord("G"):
+                scroll = 0; dirty_log = True
+                if not paused: follow = True; snapshot = []
             elif ch == ord("f"):
                 v = prompt(stdscr, "filter substring:", filt)
+                invalidate()
                 if v is not None: filt = v; scroll = 0; dirty_log = True
             elif ch == ord("F"): filt = ""; scroll = 0; dirty_log = True
         else:
@@ -771,15 +1153,26 @@ def tui(stdscr):
                     params["alias"] = Path(params[key]).parent.parent.name
                 elif kind == "int": params[key] = min(FIELDS[sel][5], params[key] + FIELDS[sel][3])
                 elif kind == "float": params[key] = round(min(FIELDS[sel][5], params[key] + FIELDS[sel][3]), 3)
-            elif ch in (10, 13):
+            elif ch in (10, 13, curses.KEY_ENTER):
                 if kind == "model":
-                    v = prompt(stdscr, "model path:", params[key])
+                    v = pick_model(stdscr, params[key]); invalidate()
                     if v: params[key] = v; params["alias"] = Path(v).parent.parent.name
                 elif kind in ("int", "float", "str"):
-                    v = prompt(stdscr, f"{label}:", str(params[key]))
+                    v = prompt(stdscr, f"{label}:", str(params[key])); invalidate()
                     if v:
-                        try: params[key] = int(v) if kind == "int" else (float(v) if kind == "float" else v)
+                        try:
+                            params[key] = int(v) if kind == "int" else (float(v) if kind == "float" else v)
+                            if kind in ("int", "float"):
+                                lo, hi = FIELDS[sel][4], FIELDS[sel][5]
+                                params[key] = min(hi, max(lo, params[key]))
+                                if kind == "float": params[key] = round(params[key], 3)
                         except Exception: status = f"bad value for {label}"
+                elif kind == "bool":
+                    params[key] = not params[key]
+                    if key == "cmoe" and params[key]: params["exps_cpu"] = False
+                    if key == "exps_cpu" and params[key]: params["cmoe"] = False
+                elif kind == "select":
+                    o = FIELDS[sel][3]; params[key] = o[(o.index(params[key]) + 1) % len(o)]
             elif ch == ord("L"):
                 try:
                     newpid, argv = launch_server(params); status = f"launched pid={newpid}"
@@ -791,7 +1184,7 @@ def tui(stdscr):
                 ex.write_text("#!/usr/bin/env bash\n" + shlex.join(build_argv(params)) + "\n"); ex.chmod(0o755)
                 status = f"exported {ex}"
             elif ch == ord("W"):
-                name = prompt(stdscr, "preset name:", params["alias"])
+                name = prompt(stdscr, "preset name:", params["alias"]); invalidate()
                 if name:
                     pr = json.loads(PRESETS.read_text()) if PRESETS.exists() else {}
                     pr[name] = params; PRESETS.write_text(json.dumps(pr, indent=1)); status = f"saved preset {name}"

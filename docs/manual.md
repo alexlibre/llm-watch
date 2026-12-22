@@ -1,6 +1,6 @@
 # llm-watch manual
 
-Version **0.1.0a1** (alpha). Layout, keys, and flags may change.
+Version **0.1.0a2** (alpha). Layout, keys, and flags may change.
 
 llm-watch is a terminal monitor and launch controller for a `llama.cpp`
 `llama-server` process. It is built for MoE offload on machines with limited
@@ -149,7 +149,7 @@ llm-watch [--version] [--poll SECONDS] {daemon,tui,report}
 | `llm-watch` or `llm-watch tui` | Curses interface. |
 | `llm-watch daemon` | Telemetry loop. `--poll` sets the sample interval in seconds (default `1.0`). |
 | `llm-watch report` | Print a profile table from `events.jsonl`. |
-| `llm-watch --version` | Print `llm-watch 0.1.0a1`. |
+| `llm-watch --version` | Print `llm-watch 0.1.0a2`. |
 
 The TUI needs a running daemon (or a fresh `state.json`) for charts, GPU
 numbers, and the session bar. The log pane reads `logs/` directly.
@@ -175,7 +175,8 @@ Every `--poll` seconds the daemon:
    `/proc/loadavg`, and `/proc/pressure/{io,memory}`.
 5. GETs `http://127.0.0.1:8080/slots` and `http://127.0.0.1:8080/metrics`.
 6. Updates ring buffers of length 240 for decode tg, prefill, watts, GPU
-   util, temperature, VRAM, CPU, SSD read, and PCIe TX.
+   util, temperature, VRAM, CPU, SSD read, and PCIe TX. A missing sample is
+   stored as `0`, so every series advances on each poll.
 7. Writes `state.json`.
 
 When the server PID changes, the run fingerprint is refreshed. If the
@@ -204,7 +205,10 @@ Header:
 - Run line: alias, pid, `cmoe`, cache MiB, GPU expert layers, KV type,
   ubatch.
 - Live line: VRAM used/total, decode `tg` and 3-second `tg`, power,
-  temperature, GPU util, cache hit percent, bottleneck tag.
+  temperature, GPU util, cache hit percent, and a detailed bottleneck
+  (`idle`, `PCIe-upload`, `CPU-experts`, `GPU-bound`, or `mixed`) with the
+  GPU, CPU, and PCIe numbers that selected it. The line is shortened when
+  the terminal is narrow so the bottleneck still fits.
 
 Left pane, top row: bar charts for GPU util, decode tg, and live prefill
 tok/s.
@@ -239,22 +243,23 @@ counts, decode `n` / mean / min / max, and the alert list.
 
 Charts keep up to 240 samples. Bars are one column wide with a one-column
 gap. The vertical scale is the min and max of the visible series. Empty
-charts show `(no data yet)`.
+charts show `(no data yet)`. Each tick appends a new point; if the daemon
+has no reading, the point is `0` and the chart keeps moving.
 
 The TUI redraws the header, charts, and session bar once per second, half a
-second after the daemon sample (`tick=1s off=0.5s`). Unchanged charts are
-left in place. Each line is padded with spaces so the previous frame does
-not show through.
+second after the daemon sample (`tick=1s off=0.5s`). Each line is padded
+with spaces so the previous frame does not show through. The footer shows
+the hotkeys for the current tab.
 
 ## Launch tab
 
 ![Launch tab](screenshot2.png)
 
 Left pane **PARAMS**: one field per row. The model row shows the file name.
-Right pane **COMMAND / STATUS / LIVE**: the full `llama-server` argv (up to
-six wrapped lines), status text, running pid, live decode tg, bottleneck, a
-decode chart, IN/OUT, context fill, SSD read, PCIe TX, CPU, RAM available,
-and IO PSI.
+Right pane **COMMAND / STATUS / LIVE / MEMORY**: the `llama-server` argv,
+status text, running pid, live decode tg, detailed bottleneck, a decode
+chart, IN/OUT, context fill, SSD read, PCIe TX, CPU, RAM available, IO PSI,
+and a memory estimate for the current parameters.
 
 Defaults (before a running server fingerprint is applied):
 
@@ -318,9 +323,29 @@ that process.
 Turning `-cmoe` on turns `exps=CPU` off. Turning `exps=CPU` on turns `-cmoe`
 off.
 
-Enter on a model, integer, float, or string field opens a one-line prompt.
-Escape cancels the prompt. Left/right on the model field cycles discovered
-GGUFs and sets alias from the path.
+Enter on the model field opens a picker of discovered GGUFs with the full
+file name. `e` in that picker switches to a path prompt. Enter on an
+integer, float, or string field opens a one-line prompt. The current value
+is highlighted; the first typed character replaces it. Arrows move the
+cursor, and long values scroll horizontally. Escape cancels the dialog.
+Left/right on the model field cycles discovered GGUFs and sets alias from
+the path. After a dialog closes, the TUI redraws.
+
+### Memory estimate
+
+The Launch pane recomputes an approximate memory table whenever a parameter
+changes. Tensor sizes come from the GGUF header (split shards included).
+GPU weights follow `n-gpu-layers`, GPU expert layers, `exps=CPU`, `-cmoe`,
+and the always-on `per_layer_token_embd=CPU` override. KV cache scales with
+context size, `parallel`, KV type, and the number of layers that store K/V.
+Indexer and SSM state, MoE cache MiB, and a compute/CUDA allowance are
+added separately.
+
+The summary shows estimated VRAM, GPU capacity, current GPU use, and
+headroom. If the estimate exceeds GPU capacity, those rows and a
+`VRAM OVERFLOW` line are drawn in red. RAM rows show mapped or resident
+weights versus `MemAvailable`. The numbers are a planning estimate, not a
+substitute for a real load.
 
 ### Generated command
 
@@ -365,16 +390,18 @@ name order.
 | --- | --- |
 | `a` | Follow the live tail |
 | `p` | Pause or resume |
-| `j` / Down | Scroll one line toward older text (pauses and snapshots) |
+| `j` / Down | Scroll one line toward older text and leave follow |
 | `k` / Up | Scroll one line toward newer text |
-| Mouse wheel | Scroll three lines (pauses and snapshots) |
+| Mouse wheel | Scroll three lines |
 | Page Down / Page Up | Scroll one pane |
 | `g` | Jump to the oldest line |
-| `G` | Jump to the newest line and stay in scroll/follow according to pause |
+| `G` | Jump to the newest line and resume follow unless paused |
 | `f` | Filter by substring |
 | `F` | Clear the filter |
 
-Scrolling leaves follow mode and freezes a snapshot until `a` is pressed.
+Scrolling up leaves follow and freezes a snapshot. Scrolling back to the
+newest line, or pressing `G`, resumes follow unless the log is paused.
+The log pane footer repeats `a follow  p pause  j/k scroll  g/G  f/F`.
 
 ### Launch
 
@@ -383,7 +410,7 @@ Scrolling leaves follow mode and freezes a snapshot until `a` is pressed.
 | Up / `k`, Down / `j` | Move the selected field |
 | Left / `-` | Decrease a number, previous select option, previous model |
 | Right / `+` / Space | Increase a number, next select option, next model, toggle a bool |
-| Enter | Type a value |
+| Enter | Open the model picker or a value dialog; toggle a bool; cycle a select |
 | `L` | Launch or restart |
 | `S` | Stop |
 | `R` | Reset to defaults, overlaying the running server fingerprint |
@@ -434,11 +461,19 @@ histogram: `< 0.5`, `0.5–0.9`, `>= 0.9`.
 
 Bottleneck is evaluated in this order:
 
-1. `idle` — GPU util `< 5` and llama CPU `< 5`
-2. `PCIe-upload` — PCIe TX `> 400`
-3. `CPU-experts` — llama CPU `> 80` and GPU util `< 60`
-4. `GPU` — GPU util `> 80`
-5. `mixed` — none of the above
+1. `idle` — GPU util `< 5` and llama CPU `< 5`. Header example:
+   `idle: GPU 0% CPU 0%`
+2. `PCIe-upload` — PCIe TX `> 400`. Header example:
+   `PCIe-upload: tx 420 MB/s`
+3. `CPU-experts` — llama CPU `> 80` and GPU util `< 60`. Header example:
+   `CPU-experts: CPU 92% GPU 41%`
+4. `GPU` — GPU util `> 80`. Header example: `GPU-bound: util 91%`
+5. `mixed` — none of the above. Header example:
+   `mixed: GPU 35% CPU 40% tx 80 MB/s`
+
+The daemon stores both the short tag and the detailed line in
+`state.json`. The TUI prints the detailed line and drops extra live fields
+when the terminal is too narrow for the full header.
 
 Alerts written into `state.json`:
 

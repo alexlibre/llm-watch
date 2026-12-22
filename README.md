@@ -4,7 +4,7 @@
 
 ![llm-watch launch](docs/screenshot2.png)
 
-Status: **alpha** (v0.1.0a1) — API, keys, and layout may change.
+Status: **alpha** (v0.1.0a2) — API, keys, and layout may change.
 
 htop-like terminal monitor and launch control for a `llama.cpp` server,
 tuned for MoE-offload setups (limited VRAM, experts on CPU, dynamic MoE
@@ -18,10 +18,12 @@ Full reference: **[docs/manual.md](docs/manual.md)**.
   read; compact live log with pause, scroll, and filter; IN/OUT totals and
   a factoid grid (decode/prefill t/s, cache hit, context fill, cold/warm,
   graphs reused, reallocs, queue, llama CPU, SSD read, PCIe TX, RAM
-  available, IO PSI); bottleneck tag.
+  available, IO PSI); detailed bottleneck that still fits the header.
 - **Launch:** editable server parameters (ngl, GPU expert layers, `-cmoe`
   and MoE cache, KV type, ubatch, threads, sampling); command preview;
-  presets; export `.sh`; start, stop, and restart `llama-server`.
+  live VRAM/RAM estimate from the current fields, with overflow in red;
+  model picker dialog; presets; export `.sh`; start, stop, and restart
+  `llama-server`.
 - **Daemon:** 1 s sample loop (poll on the second, TUI redraw +0.5 s);
   telemetry from the server log, `nvidia-smi`, `/proc`, `/slots`, and
   `/metrics`; padded redraw.
@@ -95,10 +97,11 @@ The wrapper starts `llm-watch.service` when the unit is idle, waits for
 
 - `Tab` / `1` / `2` switch tabs; `?` help; `q` quit.
 - Log: `a` follow, `p` pause, `j`/`k`/wheel/arrows/PgUp/PgDn scroll,
-  `g`/`G` ends, `f` filter, `F` clear filter.
+  `g`/`G` ends, `f` filter, `F` clear filter. Scrolling up leaves follow;
+  scrolling back to the bottom resumes follow.
 - Launch: arrows or `j`/`k` move, Left/Right or `-`/`+`/Space edit, Enter
-  types a value; `L` launch, `S` stop, `R` reset, `E` export, `W` save
-  preset, `O` load next preset.
+  opens a dialog (model picker, or a value prompt); `L` launch, `S` stop,
+  `R` reset, `E` export, `W` save preset, `O` load next preset.
 
 ## Files under LLAMA_DIR
 
